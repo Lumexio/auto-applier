@@ -330,6 +330,7 @@ def main():
         ("Search Again With Better Words", "test_p24_rewrite"),
         ("Retrieval Evaluation (rag_eval.py)", "test_p25_rag_eval"),
         ("No Daily Cap (limits.py)", "test_p26_unlimited"),
+        ("Preferred Places (USA and Canada first)", "test_p27_preferred_places"),
         ("Repository Hygiene (public repo)", "test_repo_hygiene"),
         ("Documentation (links and commands the guides name)", "test_docs"),
         ("Multi-user Readiness (config layers, profile, licence)", "test_p8_multiuser"),

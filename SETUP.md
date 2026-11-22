@@ -223,7 +223,15 @@ stage2:
     remote_authorized: keep   # "Remote - US" when you may work there but live elsewhere: keep | drop
     check_description: true   # read "must reside in the United States" style sentences
     always_keep: []           # words that keep a posting whatever its location says, e.g. ["lisbon"]
+    preferred: [US, CA]       # apply to postings located here FIRST; names or ISO codes
 ```
+
+**Preferred places.** `preferred` sorts the queue, in stage 2 and again when stage 3 takes its jobs: postings that name a preferred country (or a state or
+city of one) go first, postings that do not say where they are (blank, a bare `Remote`, `Americas`, `Worldwide`) come next, and postings that name only other
+places come last. Within each group the best match comes first. It also keeps a *remote* posting tied to a preferred country for the fit check even when you
+live elsewhere and your `authorized_countries` does not list it (`Remote - Canada`); on-site ones still need `willing_to_relocate`. It says nothing about work
+authorization: what the forms are told still comes only from `facts.yaml`. Leave it empty to turn the ordering off. When stage 3 reads the real posting it
+checks "must reside in ..." sentences against where you live, so a posting whose card showed no location is still refused if its text rules you out.
 
 The filter removes postings you could not take up, before any model spends time on them. It reads **where you live**
 (`location.country`, `location.city`), **where you may work** (`work_authorization.authorized_countries`) and **whether

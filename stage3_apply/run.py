@@ -37,6 +37,7 @@ from .ratelimit import RateLimiter, extract_domain
 
 import limits
 from agent import DEFAULT_AGENT_CFG
+from stage2_filter.location import DEFAULT_LOCATION_CFG, candidate_from, location_verdict, prioritize
 
 VALID_MODES = ("dry_run", "assisted", "autonomous")
 
@@ -709,11 +710,15 @@ def stage3_run(
                 print(f"[Stage 3] {resolved} parked question(s) can now be answered from your facts and resumes; {requeued} job(s) queued again.")
         except Exception as e:                       # never let housekeeping stop a cycle
             print(f"[Stage 3] Could not re-check the parked questions ({type(e).__name__}: {e}).")
+    location_cfg = {**DEFAULT_LOCATION_CFG, **((cfg.get("stage2") or {}).get("location") or {})}
+    candidate = candidate_from(facts, profile) if location_cfg["enabled"] else None
+    jobs = prioritize(jobs, location_cfg)            # stage2.location.preferred first (the queue comes out of the database by score only)
     fit_gate = None
     if fit_cfg["enabled"]:
         fit_gate = build_fit_gate(
             FitScorer(profile, facts, llm_cfg, fit_cfg, state),
             lambda j: Path("applications") / _safe_dirname(str(j.get("id", j["apply_url"]))),
+            location_check=(lambda j, text: location_verdict({**j, "description": text}, candidate, location_cfg)) if candidate else None,
         )
 
     try:

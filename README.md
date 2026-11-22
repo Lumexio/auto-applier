@@ -118,7 +118,8 @@ The loop below is built, tested and run by the daemon today. Each row points at 
 - **Location filter** (`stage2.location`), driven by your `facts.yaml`: where you live, which countries you may work in
   and whether you would relocate. It drops "Remote - Spain", "London" or "Austin, TX (Hybrid)" and postings whose text
   says "must reside in the United States" before any model reads them, and keeps anything it cannot read (a bare
-  "Remote", an unknown city) for the fit check. A work mode written at the end of the title ("Backend Engineer - Hybrid",
+  "Remote", an unknown city) for the fit check. `stage2.location.preferred` (default USA and Canada) puts postings in those
+  countries first. A work mode written at the end of the title ("Backend Engineer - Hybrid",
   "Engineer (Remote)") counts like one in the location field. Every cycle's log lists a few drops so a wrong one is easy to spot.
 - **Model-based fit scoring** on the actual posting text, cached per posting/profile/model. It judges what the
   cheap rules cannot, such as location, remote policy and work authorization, against your facts. A "deal-breaker" only

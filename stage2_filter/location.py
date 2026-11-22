@@ -26,6 +26,8 @@ DEFAULT_LOCATION_CFG: dict[str, Any] = {
     "remote_authorized": "keep",   # "Remote - US" when you may work there but live elsewhere: "keep" | "drop"
     "check_description": True,     # drop a posting whose text says you must live somewhere you do not
     "always_keep": [],             # words in a location that keep a posting whatever else it says ("lisbon")
+    "preferred": [],               # countries to apply to FIRST (["US", "CA"]); a remote posting tied to one is kept for the fit model even if you
+                                   # live elsewhere, exactly like one in a country you are authorized in. Says nothing about work authorization.
 }
 
 _REMOTE = re.compile(r"(?<![a-z])(?:remote|remoto|distributed|work from home|wfh|home based|home office|telecommut\w*|teletrabajo|anywhere)(?![a-z])")
@@ -121,13 +123,41 @@ def _alternative(alt: str, job_remote: bool, cand: Candidate, cfg: dict[str, Any
         if on_site and explicit_on_site and cand.country in place.codes and place.cities and not cand.relocate and not _lives_in(folded, cand):
             return f"{said} is on-site or hybrid, not where you live"
         return None
-    if place.codes & cand.authorized:                          # a country you may work in but do not live in (the US)
+    if place.codes & (cand.authorized | preferred_codes(cfg)):  # a country you may work in (or prefer) but do not live in (the US)
         if on_site:
             return None if cand.relocate else f"{said} is on-site; you live in {cand.country} and have not said you would relocate"
         if cfg["remote_authorized"] == "drop":
             return f"{said} is remote but tied to a country you do not live in"
         return None
     return f"{said} is not open to {cand.country}"
+
+
+def preferred_codes(cfg: dict[str, Any] | None) -> frozenset[str]:
+    """ISO codes of ``preferred`` ("US", "canada", "mexico" all work); names it does not know are ignored."""
+    raw = (cfg or {}).get("preferred") or []
+    return frozenset(c for c in (country_code(x) for x in (raw if isinstance(raw, list) else [raw])) if c)
+
+
+def location_tier(job: dict[str, Any], cfg: dict[str, Any] | None) -> int:
+    """0: the posting names a preferred country (or a state / city of one). 1: it does not say where (blank, "Remote", "Americas", "Worldwide").
+    2: it names only other places. All 0 when no preferred country is set, so nothing is reordered."""
+    wanted = preferred_codes(cfg)
+    if not wanted:
+        return 0
+    tiers = []
+    for alt in (a for a in re.split(r"[;|\n]+", str(job.get("location") or "")) if a.strip()):
+        seen = places_in(alt).seen
+        tiers.append(0 if seen & wanted else (2 if seen else 1))
+    return min(tiers, default=1)
+
+
+def prioritize(jobs: list[dict[str, Any]], cfg: dict[str, Any] | None) -> list[dict[str, Any]]:
+    """The same jobs, preferred places first; within a tier the order you gave (best score first) is kept."""
+    settings = {**DEFAULT_LOCATION_CFG, **(cfg or {})}
+    try:
+        return sorted(jobs, key=lambda j: location_tier(j, settings))
+    except Exception:                                          # a reordering bug must never lose or stop a job
+        return list(jobs)
 
 
 def title_mode(title: Any) -> str:

@@ -132,14 +132,37 @@ _HANDSHAKE_META = re.compile(r"\$|[•·∙]|\bago\b|\bpromoted\b|\bapply today\
 _PIPE_SPLIT = re.compile(r"\s+[•·∙]\s+")
 
 
+def clean_location(text: str) -> str:
+    """A location without the separators LinkedIn puts around it; '' when nothing with a letter in it is left (a lone '•' is not a place)."""
+    stripped = re.sub(r"^[\s•·∙|,\-–—]+|[\s•·∙|,\-–—]+$", "", text or "")
+    return stripped if re.search(r"[^\W\d_]", stripped) else ""
+
+
 def _company_and_location(rest: list[str], unknown: str) -> tuple[str, str]:
-    """First remaining line is the company ('Acme' or 'Acme • Austin, TX'); the next one is the location."""
+    """First remaining line is the company ('Acme' or 'Acme • Austin, TX'); the next real line is the location (a bare '•' line is skipped)."""
     if not rest:
         return unknown, ""
     parts = [p.strip() for p in _PIPE_SPLIT.split(rest[0]) if p.strip()]
     company = parts[0] if parts else unknown
-    location = parts[1] if len(parts) > 1 else (rest[1] if len(rest) > 1 else "")
+    location = next((c for c in (clean_location(x) for x in parts[1:] + rest[1:3]) if c), "")
     return company, location
+
+
+_HANDSHAKE_NOT_A_PLACE = re.compile(
+    r"\$|\b(?:full[- ]?time|part[- ]?time|internship|co-?op|contract|temporary|seasonal|on[- ]campus|job|paid|unpaid|apply today|promoted|ago)\b", re.I)
+
+
+def _handshake_location(meta_lines: list[str]) -> str:
+    """The place a Handshake card names after its title, or '' - only one the gazetteer recognises (or 'Remote') is taken, never a guess."""
+    from stage2_filter.places import places_in
+    for line in meta_lines:
+        for piece in _PIPE_SPLIT.split(line):
+            piece = clean_location(piece)
+            if not piece or len(piece) > 60 or _HANDSHAKE_NOT_A_PLACE.search(piece):
+                continue
+            if places_in(piece).codes or re.search(r"\bremote\b", piece, re.I):
+                return piece
+    return ""
 
 
 def parse_jobs_from_html(html: str, base_url: str = "") -> list[dict[str, Any]]:
@@ -299,6 +322,7 @@ def parse_jobs_from_html(html: str, base_url: str = "") -> list[dict[str, Any]]:
                 title=title,
                 company=company,
                 apply_url=clean_url,
+                location=_handshake_location(lines[len(head):]),
                 posted_at=parse_posted_age(card_text),
                 remote="remote" in card_text.lower(),
                 source="handshake",
