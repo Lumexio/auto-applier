@@ -114,8 +114,11 @@ def render_warnings(snap: Snapshot) -> Text:
 
 def render_today(snap: Snapshot) -> Text:
     t = Text()
-    t.append("Submissions, last 24 h  ").append(f"{snap.cap_used}/{snap.cap_limit}\n", style="bold")
-    t.append(bar(snap.cap_used, snap.cap_limit, 24)).append("\n\n")
+    if snap.cap_limit:
+        t.append("Submissions, last 24 h  ").append(f"{snap.cap_used}/{snap.cap_limit}\n", style="bold")
+        t.append(bar(snap.cap_used, snap.cap_limit, 24)).append("\n\n")
+    else:
+        t.append("Submissions, last 24 h  ").append(f"{snap.cap_used}", style="bold").append("  (no daily cap)\n\n", style="dim")
     t.append("Today\n", style="bold underline")
     shown = False
     for status in STATUSES:

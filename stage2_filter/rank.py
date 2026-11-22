@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from facts import load_facts
+from limits import daily_cap
 
 from .dedupe import dedupe
 from .filters import is_excluded, is_expired, is_scam, salary_ok
@@ -142,10 +143,10 @@ def stage2_run(
 
     deduped_jobs.sort(key=lambda j: j["score"], reverse=True)
 
-    # Cap by daily limit * safety factor
-    max_daily = profile.get("max_applications_per_day", 25)
-    cap = int(max_daily * safety_factor)
-    if len(deduped_jobs) > cap:
+    # Cap by daily limit * safety factor; with no daily cap (limits.py) every qualified job goes on to stage 3
+    max_daily = daily_cap(profile, cfg.get("stage3", {}))
+    cap = int(max_daily * safety_factor) if max_daily is not None else None
+    if cap is not None and len(deduped_jobs) > cap:
         diag.truncated_by_cap = len(deduped_jobs) - cap
         deduped_jobs = deduped_jobs[:cap]
 

@@ -55,7 +55,7 @@ This project takes the opposite approach:
    companies and keywords, minimum salary, title relevance (field and seniority), a skill-match score and a
    **location filter** that drops postings you could not take up (remote only in other countries, on-site where you
    do not live, "must reside in X"). No model is needed here; what it is unsure about it keeps for the fit check.
-3. **Stage 3: applying.** For the few jobs that survive (at most the daily cap), a local-model **fit check** reads
+3. **Stage 3: applying.** For the few jobs that survive (there is no daily cap unless you set one), a local-model **fit check** reads
    the real posting text, the form is opened and filled, and the result is verified against what the page says.
 
 ## What the MVP includes
@@ -196,7 +196,7 @@ The loop below is built, tested and run by the daemon today. Each row points at 
   the bot opens the oldest ones and, when the posting now says you applied ("Applied 2 days ago", "See application
   status"), records them as `submitted`. It only reads the page (no click, no form, no CAPTCHA), believes nothing from a
   sign-in page or another posting, looks a few times a day apart and then leaves it to you. See `python reverify.py status`.
-- **Rate limits**: a daily cap (default 25), a per-domain hourly cap and randomised delays.
+- **Rate limits**: no daily cap by default, so the daemon keeps applying every cycle for as long as it runs (set `stage3.rate_limit.global_per_day`, or `max_applications_per_day` in your profile, to add one), a per-domain hourly cap that paces each site, and randomised delays. One rule in `limits.py` decides the cap for the filter, the applier and the dashboards.
 - **Verification**: "submitted" requires evidence from the page (a confirmation message or URL), not just a click.
 - **Crash-safe**: single-instance lock, graceful shutdown on Ctrl+C / system shutdown, interrupted applications
   are parked for review rather than guessed at.

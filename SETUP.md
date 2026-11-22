@@ -260,7 +260,7 @@ stage3:
   mode: "autonomous"            # autonomous | assisted | dry_run
   max_attempts: 3               # failed postings are retried at most this often; unconfirmed ones never
   rate_limit:
-    global_per_day: 25          # rolling 24 h, counts real submissions only
+    global_per_day: 0           # 0 (or empty) = no daily cap; a number = rolling 24 h cap on real submissions. max_applications_per_day in profile.json wins over this
     per_domain_per_hour: 5
     min_delay_seconds: 5        # random pause between applications
     max_delay_seconds: 15
@@ -925,7 +925,7 @@ servers and stubbed models, so it does not need Ollama or an internet connection
 | `profile_gen.py` fails with "Resume markdown source not found" | There is no résumé folder in the expected layout. Set `AUTO_APPLIER_RESUME_DIR` to yours, or write `profile.json` by hand ([section 3.1](#31-profilejson-who-you-are-and-what-you-want)) |
 | `PyYAML is required to read config.yaml` | `python -m pip install pyyaml` |
 | Nothing is ever submitted | Probation is working as designed: run `python sites.py list`, review, then `python sites.py approve <site>`. Also check that no `dry_run` is set and the daily cap is not full |
-| "Daily application limit reached" | 25 real submissions in the last rolling 24 h. Wait, or raise `stage3.rate_limit.global_per_day` carefully |
+| "Daily application limit reached" | You set a daily cap and it is full (the start of each stage 3 run prints which one applies and where it came from). There is no daily cap by default: set `stage3.rate_limit.global_per_day: 0` AND `max_applications_per_day: 0` (or delete that line) in `profile.json`, because the profile's number wins over the config |
 | Jobs piling up as `needs_review` | `python answers.py pending`, answer or add the facts, then `--requeue` |
 | "Another daemon instance is actively running" | A daemon is already running (`setup.bat -Status`). If it is not, the lock is stale: `setup.bat -StopAll` |
 | LinkedIn / Handshake return nothing | Session expired. Run `python daemon.py --login <url>` again |

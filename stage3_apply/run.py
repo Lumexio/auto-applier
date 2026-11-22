@@ -35,6 +35,7 @@ from .ats_handlers import (
 from .confirm import wait_for_confirmation
 from .ratelimit import RateLimiter, extract_domain
 
+import limits
 from agent import DEFAULT_AGENT_CFG
 
 VALID_MODES = ("dry_run", "assisted", "autonomous")
@@ -681,9 +682,10 @@ def stage3_run(
         print("[Stage 3] DRY RUN: forms are prepared and screenshotted but nothing is submitted or recorded as an application.")
 
     rate_cfg = stage3_cfg.get("rate_limit", {})
+    print(f"[Stage 3] Daily limit: {limits.describe(profile, stage3_cfg)}.")
     limiter = RateLimiter(
         state=state,
-        per_day=profile.get("max_applications_per_day", rate_cfg.get("global_per_day", 25)),
+        per_day=limits.daily_cap(profile, stage3_cfg),
         per_domain_per_hour=profile.get("max_applications_per_domain_per_hour", rate_cfg.get("per_domain_per_hour", 5)),
     )
     limited_domains: set[str] = set()

@@ -219,7 +219,7 @@ def test_the_dashboard_never_writes_and_its_connection_cannot():
 def test_a_missing_or_broken_project_still_gives_a_snapshot():
     with tmp_cwd() as tmp:
         snap = data.snapshot(tmp, now=NOW, with_ollama=False)                         # empty folder: no db, no log, no config
-        assert not snap.db_ok and snap.recent == [] and snap.now is None and snap.cap_limit == 25
+        assert not snap.db_ok and snap.recent == [] and snap.now is None and snap.cap_limit == 0       # no config at all: no daily cap
         for fn in (render.render_header, render.render_today, render.render_funnel, render.render_models, render.render_now, render.render_needs):
             assert isinstance(fn(snap).plain, str)
         (tmp / "state.db").write_bytes(b"this is not a database")
@@ -256,10 +256,11 @@ def test_the_data_layer_needs_nothing_but_the_standard_library():
         }
 
     allowed = set(sys.stdlib_module_names) | {"yaml"}
-    # The one project module it may use is config_loader (so the dashboard reads config.local.yaml like everything else), which is itself
-    # nothing but the standard library and PyYAML.
-    assert imports(Path(data.__file__)) - {"config_loader"} <= allowed, imports(Path(data.__file__)) - allowed
+    # The project modules it may use are config_loader (so the dashboard reads config.local.yaml like everything else) and limits (so it shows
+    # the same daily cap the daemon applies); each is itself nothing but the standard library and PyYAML.
+    assert imports(Path(data.__file__)) - {"config_loader", "limits"} <= allowed, imports(Path(data.__file__)) - allowed
     assert imports(Path(data.__file__).parent.parent / "config_loader.py") <= allowed
+    assert imports(Path(data.__file__).parent.parent / "limits.py") <= allowed
 
 
 def test_small_formatting_helpers():
