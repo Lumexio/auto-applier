@@ -937,6 +937,7 @@ servers and stubbed models, so it does not need Ollama or an internet connection
 | Jobs piling up as `needs_review` | `python answers.py pending`, answer or add the facts, then `--requeue` |
 | "Another daemon instance is actively running" | A daemon is already running (`setup.bat -Status`). If it is not, the lock is stale: `setup.bat -StopAll` |
 | LinkedIn / Handshake return nothing | Session expired. Run `python daemon.py --login <url>` again |
+| "signed out of LinkedIn" | The bot's browser lost its LinkedIn session (it was sent to the sign-in wall, or the posting showed "Join now"). Run `python daemon.py --login https://www.linkedin.com/login`; after three walls in a row the rest of LinkedIn waits for the next cycle and no job pays an attempt for it |
 | A site is always `unsupported` / parked | Open `applications/<job>/trace/` and read the last step and screenshot. Usually a CAPTCHA, a login wall, a button the agent will not press, or a site that redirects elsewhere (add trusted hosts to `agent.allowed_domains`) |
 | An application shows `unconfirmed` | Submit was clicked but no confirmation appeared. LinkedIn and Handshake postings are looked at again by the bot (`python reverify.py status` says when); for any other site check by hand. The bot will not send it again |
 | Firefox profile locked | Close any Firefox using `.browser_profile`; the launcher normally clears stale locks |

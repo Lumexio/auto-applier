@@ -3,15 +3,25 @@
 from __future__ import annotations
 
 from typing import Any
+from urllib.parse import urlparse
 
 from .base import (
     BaseHandler,
+    LoginRequired,
     PreparedForm,
     Step,
     SubmissionResult,
     UnsupportedForm,
     register,
 )
+
+# The "apply on the employer's site" control. LinkedIn now shows it as a link reading "Apply" whose accessible name is "Apply on
+# company website", without the jobs-apply-button class: the class selectors alone reported "no apply button" on it.
+OFFSITE_APPLY = ("a[aria-label*='on company website' i]", "button[aria-label*='on company website' i]")
+# A signed-out (guest) LinkedIn page: the sign-in wall itself, or a posting that offers to join. A signed-in page never offers "Join now".
+SIGNED_OUT_PATHS = ("/authwall", "/uas/login", "/login", "/checkpoint/", "/signup")
+SIGNED_OUT_MARKERS = ("a:has-text('Join now')", "button:has-text('Join now')")
+LOGIN_HINT = "sign in again with: python daemon.py --login https://www.linkedin.com/login"
 
 
 @register
@@ -21,6 +31,14 @@ class LinkedInHandler(BaseHandler):
     html_markers = ("jobs-apply-button", "easy-apply", "linkedin.com/jobs")
     # Shown on a posting you already applied to (unverified wording; if wrong, behaviour is unchanged).
     applied_markers = ("See application status", "Application submitted")
+
+    def _signed_out(self) -> bool:
+        """The browser lost its LinkedIn session. Without this check an expired login looked like "no apply button"."""
+        path = urlparse(self._current_url()).path.lower()
+        if any(path.startswith(p) for p in SIGNED_OUT_PATHS):
+            return True
+        has = getattr(self.session, "has", None)
+        return callable(has) and any(has(s) for s in SIGNED_OUT_MARKERS)
 
     def __init__(self, session: Any, *, timeout_s: int = 30) -> None:
         super().__init__(session, timeout_s=timeout_s)
@@ -32,11 +50,14 @@ class LinkedInHandler(BaseHandler):
         )
 
     def iter_steps(self, profile: dict[str, Any], job: dict[str, Any]):
+        if self._signed_out():
+            raise LoginRequired(f"{self.name}: signed out of LinkedIn; {LOGIN_HINT}")
         apply_selectors = [
             "button:has-text('Easy Apply')",
             "button.jobs-apply-button",
             "button:has-text('Apply')",
             "a.jobs-apply-button",
+            *OFFSITE_APPLY,
         ]
         if not self._any_present(apply_selectors):
             raise UnsupportedForm(f"{self.name}: no apply button found on job posting")
@@ -47,7 +68,7 @@ class LinkedInHandler(BaseHandler):
         )
 
         if not is_easy_apply:
-            external = ("a.jobs-apply-button", "button.jobs-apply-button", "a:has-text('Apply')", "button:has-text('Apply')")
+            external = (*OFFSITE_APPLY, "a.jobs-apply-button", "button.jobs-apply-button", "a:has-text('Apply')", "button:has-text('Apply')")
             if self._delegate_external(profile, job, external):
                 yield Step(name="external_agent_ready", fields=[])
                 return

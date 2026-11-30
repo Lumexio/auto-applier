@@ -21,6 +21,7 @@ Pages (all under http://127.0.0.1:<port>):
                      a closed posting, and a page with nothing to click
   /li/job/applied|lookalike|walled|elsewhere    the same posting seen again after an unconfirmed application: one that says you applied, one that only
                      has look-alike words, one that redirects to a sign-in page (/uas/login), one that redirects to a different posting
+  /li/job/offsite|guest    LinkedIn's "Apply on company website" link (new tab, skip links on the page), and the signed-out guest view
   /chain/N, /loop    flows that never finish
 """
 
@@ -206,6 +207,25 @@ class FakeATS:
                 "<nav><a href=\"/me/jobs\">Applied jobs</a></nav><h1>Senior Backend Engineer</h1><p>Applied Materials partner</p>"
                 "<p>Once your application submitted is reviewed you will hear from us. Applicants who applied earlier are considered first.</p>")),
             "/uas/login": lambda: layout("Sign in | LinkedIn", "<h1>Sign in</h1><form action=\"/uas/login-submit\" method=\"post\"><input name=\"session_key\"></form>"),
+            # LinkedIn's current posting layout: skip links before the page, and an external "Apply" whose accessible name is
+            # "Apply on company website" (no jobs-apply-button class); it opens the employer's form in a new tab.
+            "/li/job/offsite": lambda: (
+                '<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Senior Backend Engineer | Acme | LinkedIn</title></head><body>'
+                '<div class="skip-links"><button type="button">Skip to search</button><button type="button">Skip to main content</button>'
+                '<button type="button">Close jump menu</button></div>'
+                "<main><h1>Senior Backend Engineer</h1><p>Acme</p><p>Responses managed off LinkedIn</p>"
+                '<a aria-label="Apply on company website" href="/apply/1" target="_blank">Apply</a> <button type="button">Save</button>'
+                "</main></body></html>"),
+            # The same control as LinkedIn wires it: the click first reports itself, and the employer's tab opens a moment later.
+            "/li/job/offsite-late": lambda: layout("Senior Backend Engineer | Acme | LinkedIn", (
+                "<h1>Senior Backend Engineer</h1><p>Acme</p><p>Responses managed off LinkedIn</p>"
+                '<a aria-label="Apply on company website" href="#apply" '
+                "onclick=\"setTimeout(function(){window.open('/apply/1')}, 600); return false;\">Apply</a>")),
+            # What a browser whose LinkedIn session expired sees: the guest view of a posting.
+            "/li/job/guest": lambda: (
+                '<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Senior Backend Engineer | LinkedIn</title></head><body>'
+                '<header><a href="/signup/cold-join">Join now</a> <a href="/uas/login?session_redirect=%2Fli%2Fjob%2Fguest">Sign in</a></header>'
+                '<main><h1>Senior Backend Engineer</h1><p>Acme</p><button class="jobs-apply-button">Easy Apply</button></main></body></html>'),
         }.get(path)
         if page:
             return 200, page(), None

@@ -163,6 +163,11 @@ def test_buttons_are_classified_by_what_clicking_them_would_do():
                   "Privacy policy", "Help", "Learn more", "Set up a job alert"):
         assert cat(label) == "never", label
     assert cat("Let's go!") == "other" and cat("Meet the team") == "other"
+    # Moving the focus within the page is never the way forward, and on a form page an unknown button stopped the agent.
+    for label in ("Skip to search", "Skip to main content", "Skip to primary content", "Skip to footer", "Close jump menu",
+                  "Skip navigation", "Customize cookies", "Customise preferences", "Cookie preferences"):
+        assert cat(label, True, True) == "never", label
+    assert cat("Skip") == "back" and cat("Skip this step") == "other"                                # an optional step's own button is untouched
     assert cat("Reject all", cookie=True) == "cookie_reject" and cat("Accept all cookies", cookie=True) == "cookie_accept"
     assert cat("Reject all", cookie=False) == "other"                                           # "reject" outside a cookie banner is not that
     for href in ("mailto:hr@acme.com", "tel:+15551234", "javascript:void(0)", "https://acme.com/files/job.pdf"):

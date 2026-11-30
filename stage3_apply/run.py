@@ -44,6 +44,7 @@ VALID_MODES = ("dry_run", "assisted", "autonomous")
 # This many postings in a row on one site that send the browser to a sign-in page: the session expired, so the rest of that site's
 # jobs wait for the next cycle instead of each one being tried (and marked) against a page that cannot work.
 SIGN_IN_WALLS_BEFORE_GIVING_UP = 3
+APPLY_TAB_WAIT_MS = 1500                # a second look for a tab an Apply click opens late (same wait as the scripts' own hand-over)
 
 # What a failed attempt leaves in the job's folder; removed when the job is tried again so an old picture never describes a new run.
 FAILURE_FILES = ("failure.png", "failure.json")
@@ -338,7 +339,10 @@ class PlaywrightSession:
         except Exception:
             loc.evaluate("el => el.click()")           # covered by an overlay, or an unusual custom control
         self.settle(self.settle_ms)                    # a popup announces itself while we wait for the page to settle
-        self.adopt_new_page(wait_ms=0)
+        if not self.adopt_new_page(wait_ms=0) and getattr(action, "category", "") == "apply":
+            # An "apply on the employer's site" control may open its tab only after a tracking call (LinkedIn does): without a
+            # second look the agent stayed on the posting, which by then only said "Did you finish applying?".
+            self.adopt_new_page(wait_ms=APPLY_TAB_WAIT_MS)
 
     def upload_file(self, field: Any, path: str) -> None:
         self._frame(getattr(field, "frame", 0)).locator(f'[data-aa-file="{field.id}"]').first.set_input_files(str(Path(path).resolve()))
