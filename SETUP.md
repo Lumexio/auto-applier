@@ -1,8 +1,8 @@
 # Setup Guide
 
 How to install, configure and run the AI Auto Job Applier. For what the project is and why it behaves the way it
-does, read the [README](README.md) first; its section [What the MVP includes](README.md#what-the-mvp-includes) lists what is built, the
-properties it keeps and what is left out.
+does, read the [README](README.md) first: its [Features](README.md#features) list what is built, [What the MVP includes](README.md#what-the-mvp-includes)
+the properties it keeps and what is left out, and [Installation and setup](README.md#installation-and-setup) the short path through this guide.
 
 **Contents**
 1. [Requirements](#1-requirements)
