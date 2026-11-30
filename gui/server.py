@@ -29,6 +29,7 @@ from gui.service import ActionError, Desk
 APP_NAME = "auto-applier-desk"
 STATIC = Path(__file__).resolve().parent / "static"
 MAX_BODY = 64 * 1024
+MAX_DISCARD = 1024 * 1024               # how much of a refused body is read away so the refusal reaches the client
 CSP = ("default-src 'none'; img-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; "
        "base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
 
@@ -59,6 +60,7 @@ class Handler(BaseHTTPRequestHandler):
     server: DeskServer
     server_version = "AutoApplierDesk"
     protocol_version = "HTTP/1.0"                                    # one request per connection: a refused POST never leaves its body behind
+    timeout = 10                                                     # a client that announces a body and never sends it cannot hold a thread
 
     def log_message(self, format: str, *args: Any) -> None:        # noqa: A002 - the base class's signature
         pass                                                         # a refresh every few seconds would drown the console
@@ -84,6 +86,19 @@ class Handler(BaseHTTPRequestHandler):
 
     def _refuse(self, status: int, message: str) -> None:
         self._json({"ok": False, "error": message}, status)
+
+    def _discard_body(self, length: int) -> None:
+        # Closing a socket with unread data makes Windows send a reset, and the client never sees the refusal.
+        # Read a modestly oversized body away first; anything larger is simply cut off.
+        remaining = min(length, MAX_DISCARD) if length > 0 else 0
+        try:
+            while remaining > 0:
+                chunk = self.rfile.read(min(remaining, 16 * 1024))
+                if not chunk:
+                    break
+                remaining -= len(chunk)
+        except OSError:
+            pass
 
     def _own_origin(self) -> bool:
         if self.headers.get("Host", "") not in self.server.allowed_hosts:
@@ -152,6 +167,7 @@ class Handler(BaseHTTPRequestHandler):
         except ValueError:
             length = -1
         if not 0 < length <= MAX_BODY:
+            self._discard_body(length)
             return self._refuse(413, "That request is too large.")
         try:
             body = json.loads(self.rfile.read(length).decode("utf-8"))
