@@ -379,8 +379,12 @@ class FitScorer:
 def build_fit_gate(
     scorer: FitScorer,
     audit_dir_for: Callable[[dict[str, Any]], Path | None] = lambda job: None,
+    location_check: Callable[[dict[str, Any], str], str | None] | None = None,
 ) -> Callable[[Any, dict[str, Any]], None]:
-    """The ``before_fill`` hook for a handler: raises NotAFit when the posting should not be applied to."""
+    """The ``before_fill`` hook for a handler: raises NotAFit when the posting should not be applied to.
+
+    ``location_check(job, posting_text)`` returns why the posting is somewhere you could not work, or None. Stage 2 only had the card (often no
+    location, never the text); here the real posting has been read, so "must reside in ..." sentences are checked before anything is filled in."""
 
     def gate(session: Any, job: dict[str, Any]) -> None:
         text = job.get("description") or ""
@@ -391,6 +395,13 @@ def build_fit_gate(
                     text = page_text(9000)
                 except Exception:
                     pass
+        if location_check is not None:
+            try:
+                why_not_here = location_check(job, text)
+            except Exception:                                  # a bug in the check must never stop an application that was fine
+                why_not_here = None
+            if why_not_here:
+                raise NotAFit(f"not somewhere you can work: {why_not_here}")
         result = scorer.score(job, text)
 
         folder = audit_dir_for(job)

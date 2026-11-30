@@ -17,6 +17,8 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
+from limits import daily_cap
+
 OLLAMA_DEFAULT = "http://127.0.0.1:11434"
 FRESH_HEARTBEAT_S = 90          # the daemon beats every <=10 s while waiting, and once per job while working
 STALE_IN_PROGRESS_S = 20 * 60   # an application that has been "in progress" longer than this is a leftover, not live work
@@ -201,7 +203,7 @@ class Snapshot:
     all_time: dict[str, int] = field(default_factory=dict)
     week: list[tuple[str, int, int]] = field(default_factory=list)       # (day, submitted, everything else)
     cap_used: int = 0
-    cap_limit: int = 25
+    cap_limit: int = 0                 # 0 = no daily cap
     run: dict[str, Any] | None = None
     funnel: dict[str, int] = field(default_factory=dict)
     stage3: dict[str, int] = field(default_factory=dict)                 # outcomes of the latest run's applications
@@ -275,7 +277,11 @@ def snapshot(root: str | Path, now: datetime | None = None, with_ollama: bool = 
     now = now or datetime.now(timezone.utc)
     cfg = load_config(root)
     snap = Snapshot(taken_at=now, root=root)
-    snap.cap_limit = int(((cfg.get("stage3") or {}).get("rate_limit") or {}).get("global_per_day", 25))
+    try:
+        profile = json.loads((root / "profile.json").read_text(encoding="utf-8"))      # its max_applications_per_day wins over the config, as in the daemon
+    except (OSError, ValueError):
+        profile = {}
+    snap.cap_limit = daily_cap(profile if isinstance(profile, dict) else {}, cfg.get("stage3") or {}) or 0      # 0 = no daily cap
     snap.mode = str((cfg.get("stage3") or {}).get("mode", ""))
     snap.base_model = str((cfg.get("llm") or {}).get("model", ""))
     snap.log = tail_lines(root / (((cfg.get("daemon") or {}).get("log_file")) or "daemon.log"), 40)

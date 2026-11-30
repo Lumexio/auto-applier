@@ -217,6 +217,64 @@ def test_a_page_with_nothing_to_click_still_fails_and_says_why_in_both_voices():
         assert str(e) == "linkedin: no apply button found on job posting" and env.ats.hit_paths() == ["/li/job/nobutton"]
 
 
+# =========================================================================== LinkedIn's external Apply, and a lost session
+
+def test_linkedins_apply_on_company_website_link_is_an_apply_button_not_no_apply_button():
+    from stage3_apply.ats_handlers.linkedin import OFFSITE_APPLY
+
+    session = SeesThePage(url=URL, present={OFFSITE_APPLY[0]})
+    steps = list(handler_on(session, enabled=False).iter_steps({}, JOB))                  # no agent: the posting is handed back as external
+    assert [s.name for s in steps] == ["external_apply_redirect"]
+    assert not [a for a in session.actions if a[0] == "click"], "nothing is clicked when no agent can carry on"
+
+
+def test_a_signed_out_linkedin_says_so_instead_of_no_apply_button():
+    from stage3_apply.ats_handlers.linkedin import LOGIN_HINT
+
+    for session in (SeesThePage(url=URL, present={"a:has-text('Join now')", "button:has-text('Easy Apply')"}),   # the guest view of a posting
+                    SeesThePage(url="https://www.linkedin.com/authwall?trk=x"),                                   # sent to the sign-in wall
+                    SeesThePage(url="https://www.linkedin.com/uas/login?session_redirect=x")):
+        started, walk = agent_says()
+        with walk:
+            e = expect(LoginRequired, lambda: list(handler_on(session).iter_steps({}, JOB)))
+        assert "signed out of LinkedIn" in str(e) and LOGIN_HINT in str(e) and started == [], session.url
+    signed_in = SeesThePage(url=URL, present={"a:has-text('Sign in')"})                   # a "Sign in" alone (some other widget) is not a lost session
+    e = expect(UnsupportedForm, lambda: list(handler_on(signed_in, enabled=False).iter_steps({}, JOB)))
+    assert "no apply button" in str(e)
+
+
+def test_an_apply_on_company_website_link_is_followed_into_its_new_tab_and_one_application_arrives():
+    with agent_env() as env:
+        if skipped(env):
+            return
+        sc = env.fresh(model=ScriptedModel(), handler_cls=LinkedInHandler)
+        sc.run("/li/job/offsite")
+        assert isinstance(sc.handler._delegate, AgentHandler) and "/apply/1" in sc.session.current_url()
+        res = sc.handler.submit()
+        assert res.ok and res.confirmed is True and len(env.ats.applications) == 1
+
+
+def test_an_apply_control_whose_tab_opens_late_is_still_followed_by_the_agent():
+    """LinkedIn opens the employer's tab after a tracking call; the agent used to read the posting again and give up on it."""
+    with agent_env() as env:
+        if skipped(env):
+            return
+        sc = env.fresh(model=ScriptedModel())                                             # the agent on its own, as after a hand-over
+        sc.run("/li/job/offsite-late")
+        assert "/apply/1" in sc.session.current_url()
+        res = sc.handler.submit()
+        assert res.ok and res.confirmed is True and len(env.ats.applications) == 1
+
+
+def test_the_guest_view_of_a_posting_is_a_login_wall_and_nothing_is_clicked_or_sent():
+    with agent_env() as env:
+        if skipped(env):
+            return
+        sc = env.fresh(model=ScriptedModel(), handler_cls=LinkedInHandler)
+        e = expect(LoginRequired, lambda: sc.run("/li/job/guest"))
+        assert "signed out of LinkedIn" in str(e) and env.ats.applications == [] and env.ats.hit_paths() == ["/li/job/guest"]
+
+
 # =========================================================================== the sign-in check looks at the page it just opened
 
 def test_the_sign_in_check_looks_at_the_page_just_opened_not_the_one_before():

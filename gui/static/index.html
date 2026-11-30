@@ -193,7 +193,7 @@ function drawStatus() {
   const d = o.daemon || {};
   const cls = d.state === "running" ? "good" : d.state === "stalled" ? "warn" : "bad";
   bar.append(h("span", { class: "chip " + cls }, "daemon " + (d.state || "unknown")));
-  if (o.cap) bar.append(h("span", {}, "today ", h("b", {}, `${(o.today || {}).submitted || 0} submitted`), ` · ${o.cap.used}/${o.cap.limit} of the daily cap`));
+  if (o.cap) bar.append(h("span", {}, "today ", h("b", {}, `${(o.today || {}).submitted || 0} submitted`), o.cap.limit ? ` · ${o.cap.used}/${o.cap.limit} of the daily cap` : " · no daily cap"));
   if (o.mode) bar.append(h("span", {}, "mode ", h("b", {}, o.mode)));
   if (o.now && o.now.live) bar.append(h("span", {}, "applying: ", h("b", {}, o.now.title), " @ " + o.now.company));
   else if (d.activity) bar.append(h("span", { title: d.activity }, d.activity.length > 70 ? d.activity.slice(0, 69) + "…" : d.activity));

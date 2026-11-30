@@ -130,7 +130,8 @@ def render(snap: data.Snapshot, parked: list[data.ParkedRow], color: bool = Fals
     else:
         loaded = ", ".join(m.name for m in snap.models) or "no model loaded"
         line(f"ollama  {s.good('up')} ({loaded})")
-    line(f"today   {snap.today.get('submitted', 0)} submitted  ·  {snap.cap_used}/{snap.cap_limit} of the daily cap used")
+    cap_note = f"{snap.cap_used}/{snap.cap_limit} of the daily cap used" if snap.cap_limit else "no daily cap"
+    line(f"today   {snap.today.get('submitted', 0)} submitted  ·  {cap_note}")
 
     questions = snap.pending
     disputed = [v for v in snap.vetoes if v.where == "disputed"]

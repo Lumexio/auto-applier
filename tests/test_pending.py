@@ -77,7 +77,7 @@ def test_the_screen_lists_everything_waiting_with_the_command_to_deal_with_it():
 
         text = screen(tmp)
 
-        assert "AUTO-APPLIER" in text and "daemon  running" in text and "ollama  up (qwen2.5:7b)" in text and "1 submitted  ·  0/25 of the daily cap" in text
+        assert "AUTO-APPLIER" in text and "daemon  running" in text and "ollama  up (qwen2.5:7b)" in text and "1 submitted  ·  no daily cap" in text
         needs = text.split("NEEDS YOU")[1].split("WAITING ON THE MACHINE")[0]
         assert "1 question the forms asked" in needs and "How many years of PHP" in needs and "×2 jobs" in needs and 'answers.py set "<question>" "<answer>" --requeue' in needs
         assert "1 job where the fit models disagree" in needs and "Role d1" in needs and "fit_review.py list" in needs

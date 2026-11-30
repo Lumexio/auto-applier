@@ -214,7 +214,8 @@ class PageSnapshot:
 _NEVER = re.compile(
     r"\b(delete|remove|withdraw|discard|sign ?out|log ?out|deactivate|unsubscribe|create (an? )?(account|profile)|register|sign ?up|"
     r"join( now| us| our)?|download|print|share|refer(ral)?|job alerts?|create alert|subscribe|follow|report|flag|feedback|contact us|"
-    r"help center|faq|privacy( policy)?|terms|cookie (policy|settings)|manage (cookies|preferences)|save (this )?job|save for later|"
+    r"help center|faq|privacy( policy)?|terms|cookie (policy|settings|preferences)|manage (cookies|preferences)|"
+    r"customi[sz]e (cookies|cookie settings|(cookie )?preferences)|save (this )?job|save for later|"
     r"save (as )?draft|continue later|talent (network|community)|apply with (linkedin|indeed|google|facebook|seek|xing|apple)|"
     r"sign in( with)?|continue with (google|linkedin|facebook|apple|email)|log ?in( with)?|talk to|chat( with)?|watch|learn more|"
     r"view (all )?jobs|see (all )?jobs|search jobs|careers home)\b|^help$",
@@ -238,6 +239,9 @@ _APPLY = re.compile(
     re.IGNORECASE,
 )
 _BACK = re.compile(r"^(back|previous|go back|cancel|close|dismiss|no|exit|skip)\W*$", re.IGNORECASE)
+# Keyboard shortcuts within the page ("Skip to main content", LinkedIn's "Close jump menu"): they only move the focus, and on a form
+# page an unknown button stops the agent, so these alone made it give up on LinkedIn and Dropbox postings.
+_JUMP = re.compile(r"^(skip to\b.*|skip (navigation|nav|links)|(open|close) jump menu)$", re.IGNORECASE)
 
 SAFE_CATEGORIES = ("apply", "next", "review", "submit", "other")
 
@@ -253,7 +257,7 @@ def classify_action(a: Action, page_has_form: bool, cookie_banner: bool = False)
             return "cookie_reject"
         if re.search(r"\b(accept|allow|agree|got it|ok|okay)\b", label, re.IGNORECASE):
             return "cookie_accept"
-    if _NEVER.search(label):
+    if _NEVER.search(label) or _JUMP.match(label):
         return "never"
     if _UPLOAD.search(label) and not _SUBMIT.search(label):
         return "upload"

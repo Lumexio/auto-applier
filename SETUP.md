@@ -1,8 +1,8 @@
 # Setup Guide
 
 How to install, configure and run the AI Auto Job Applier. For what the project is and why it behaves the way it
-does, read the [README](README.md) first; its section [What the MVP includes](README.md#what-the-mvp-includes) lists what is built, the
-properties it keeps and what is left out.
+does, read the [README](README.md) first: its [Features](README.md#features) list what is built, [What the MVP includes](README.md#what-the-mvp-includes)
+the properties it keeps and what is left out, and [Installation and setup](README.md#installation-and-setup) the short path through this guide.
 
 **Contents**
 1. [Requirements](#1-requirements)
@@ -223,7 +223,15 @@ stage2:
     remote_authorized: keep   # "Remote - US" when you may work there but live elsewhere: keep | drop
     check_description: true   # read "must reside in the United States" style sentences
     always_keep: []           # words that keep a posting whatever its location says, e.g. ["lisbon"]
+    preferred: [US, CA]       # apply to postings located here FIRST; names or ISO codes
 ```
+
+**Preferred places.** `preferred` sorts the queue, in stage 2 and again when stage 3 takes its jobs: postings that name a preferred country (or a state or
+city of one) go first, postings that do not say where they are (blank, a bare `Remote`, `Americas`, `Worldwide`) come next, and postings that name only other
+places come last. Within each group the best match comes first. It also keeps a *remote* posting tied to a preferred country for the fit check even when you
+live elsewhere and your `authorized_countries` does not list it (`Remote - Canada`); on-site ones still need `willing_to_relocate`. It says nothing about work
+authorization: what the forms are told still comes only from `facts.yaml`. Leave it empty to turn the ordering off. When stage 3 reads the real posting it
+checks "must reside in ..." sentences against where you live, so a posting whose card showed no location is still refused if its text rules you out.
 
 The filter removes postings you could not take up, before any model spends time on them. It reads **where you live**
 (`location.country`, `location.city`), **where you may work** (`work_authorization.authorized_countries`) and **whether
@@ -260,7 +268,7 @@ stage3:
   mode: "autonomous"            # autonomous | assisted | dry_run
   max_attempts: 3               # failed postings are retried at most this often; unconfirmed ones never
   rate_limit:
-    global_per_day: 25          # rolling 24 h, counts real submissions only
+    global_per_day: 0           # 0 (or empty) = no daily cap; a number = rolling 24 h cap on real submissions. max_applications_per_day in profile.json wins over this
     per_domain_per_hour: 5
     min_delay_seconds: 5        # random pause between applications
     max_delay_seconds: 15
@@ -925,10 +933,11 @@ servers and stubbed models, so it does not need Ollama or an internet connection
 | `profile_gen.py` fails with "Resume markdown source not found" | There is no résumé folder in the expected layout. Set `AUTO_APPLIER_RESUME_DIR` to yours, or write `profile.json` by hand ([section 3.1](#31-profilejson-who-you-are-and-what-you-want)) |
 | `PyYAML is required to read config.yaml` | `python -m pip install pyyaml` |
 | Nothing is ever submitted | Probation is working as designed: run `python sites.py list`, review, then `python sites.py approve <site>`. Also check that no `dry_run` is set and the daily cap is not full |
-| "Daily application limit reached" | 25 real submissions in the last rolling 24 h. Wait, or raise `stage3.rate_limit.global_per_day` carefully |
+| "Daily application limit reached" | You set a daily cap and it is full (the start of each stage 3 run prints which one applies and where it came from). There is no daily cap by default: set `stage3.rate_limit.global_per_day: 0` AND `max_applications_per_day: 0` (or delete that line) in `profile.json`, because the profile's number wins over the config |
 | Jobs piling up as `needs_review` | `python answers.py pending`, answer or add the facts, then `--requeue` |
 | "Another daemon instance is actively running" | A daemon is already running (`setup.bat -Status`). If it is not, the lock is stale: `setup.bat -StopAll` |
 | LinkedIn / Handshake return nothing | Session expired. Run `python daemon.py --login <url>` again |
+| "signed out of LinkedIn" | The bot's browser lost its LinkedIn session (it was sent to the sign-in wall, or the posting showed "Join now"). Run `python daemon.py --login https://www.linkedin.com/login`; after three walls in a row the rest of LinkedIn waits for the next cycle and no job pays an attempt for it |
 | A site is always `unsupported` / parked | Open `applications/<job>/trace/` and read the last step and screenshot. Usually a CAPTCHA, a login wall, a button the agent will not press, or a site that redirects elsewhere (add trusted hosts to `agent.allowed_domains`) |
 | An application shows `unconfirmed` | Submit was clicked but no confirmation appeared. LinkedIn and Handshake postings are looked at again by the bot (`python reverify.py status` says when); for any other site check by hand. The bot will not send it again |
 | Firefox profile locked | Close any Firefox using `.browser_profile`; the launcher normally clears stale locks |

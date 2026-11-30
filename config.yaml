@@ -141,6 +141,9 @@ stage2:
     remote_authorized: keep      # "Remote - US" when you may work there but live elsewhere: keep (the fit model judges) | drop
     check_description: true      # read "must reside in the United States" style sentences in the posting text
     always_keep: []              # words that keep a posting whatever its location says, e.g. ["lisbon"]
+    preferred: [US, CA]          # apply to postings located here FIRST (the others still follow, after postings whose place is not stated). Names or ISO codes.
+                                 # A remote posting tied to one of them is kept for the fit model even if you live elsewhere (Canada included); this says nothing
+                                 # about work authorization: what the forms are told still comes from facts.yaml.
 
 stage3:
   mode: "autonomous"     # autonomous | assisted | dry_run
@@ -150,8 +153,8 @@ stage3:
   max_attempts: 3        # failed / error-skipped postings are retried at most this many times; unconfirmed ones never
   resume_per_job: true   # attach the resume version that fits the job (resume-frontend.pdf for a frontend title ...); false = always the default
   rate_limit:
-    global_per_day: 25
-    per_domain_per_hour: 5
+    global_per_day: 0               # 0 (or empty) = no daily cap: the daemon keeps applying every cycle. A number caps it. A max_applications_per_day in profile.json wins over this.
+    per_domain_per_hour: 5          # NOT a daily quota: it paces each site so your logged-in accounts are not flagged for bursts
     min_delay_seconds: 5
     max_delay_seconds: 15
 

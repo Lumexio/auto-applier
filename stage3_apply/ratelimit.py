@@ -15,7 +15,7 @@ class RateLimiter:
     def __init__(
         self,
         state: Any = None,
-        per_day: int = 25,
+        per_day: int | None = 25,                 # None: no daily cap (see limits.py); the per-domain hourly cap still applies
         per_domain_per_hour: int = 5,
     ) -> None:
         self.state = state
@@ -31,14 +31,14 @@ class RateLimiter:
         """
         domain = extract_domain(url)
         if self.state:
-            if self.state.count_daily_global_submits() >= self.per_day:
+            if self.per_day is not None and self.state.count_daily_global_submits() >= self.per_day:
                 return "daily"
             if self.state.count_hourly_domain_attempts(domain) >= self.per_domain_per_hour:
                 return "domain"
             return None
 
         # In-memory fallback
-        if len(self._mem_events) >= self.per_day:
+        if self.per_day is not None and len(self._mem_events) >= self.per_day:
             return "daily"
         if sum(1 for d, _ in self._mem_events if d == domain) >= self.per_domain_per_hour:
             return "domain"

@@ -35,13 +35,16 @@ from .ats_handlers import (
 from .confirm import wait_for_confirmation
 from .ratelimit import RateLimiter, extract_domain
 
+import limits
 from agent import DEFAULT_AGENT_CFG
+from stage2_filter.location import DEFAULT_LOCATION_CFG, candidate_from, location_verdict, prioritize
 
 VALID_MODES = ("dry_run", "assisted", "autonomous")
 
 # This many postings in a row on one site that send the browser to a sign-in page: the session expired, so the rest of that site's
 # jobs wait for the next cycle instead of each one being tried (and marked) against a page that cannot work.
 SIGN_IN_WALLS_BEFORE_GIVING_UP = 3
+APPLY_TAB_WAIT_MS = 1500                # a second look for a tab an Apply click opens late (same wait as the scripts' own hand-over)
 
 # What a failed attempt leaves in the job's folder; removed when the job is tried again so an old picture never describes a new run.
 FAILURE_FILES = ("failure.png", "failure.json")
@@ -336,7 +339,10 @@ class PlaywrightSession:
         except Exception:
             loc.evaluate("el => el.click()")           # covered by an overlay, or an unusual custom control
         self.settle(self.settle_ms)                    # a popup announces itself while we wait for the page to settle
-        self.adopt_new_page(wait_ms=0)
+        if not self.adopt_new_page(wait_ms=0) and getattr(action, "category", "") == "apply":
+            # An "apply on the employer's site" control may open its tab only after a tracking call (LinkedIn does): without a
+            # second look the agent stayed on the posting, which by then only said "Did you finish applying?".
+            self.adopt_new_page(wait_ms=APPLY_TAB_WAIT_MS)
 
     def upload_file(self, field: Any, path: str) -> None:
         self._frame(getattr(field, "frame", 0)).locator(f'[data-aa-file="{field.id}"]').first.set_input_files(str(Path(path).resolve()))
@@ -681,9 +687,10 @@ def stage3_run(
         print("[Stage 3] DRY RUN: forms are prepared and screenshotted but nothing is submitted or recorded as an application.")
 
     rate_cfg = stage3_cfg.get("rate_limit", {})
+    print(f"[Stage 3] Daily limit: {limits.describe(profile, stage3_cfg)}.")
     limiter = RateLimiter(
         state=state,
-        per_day=profile.get("max_applications_per_day", rate_cfg.get("global_per_day", 25)),
+        per_day=limits.daily_cap(profile, stage3_cfg),
         per_domain_per_hour=profile.get("max_applications_per_domain_per_hour", rate_cfg.get("per_domain_per_hour", 5)),
     )
     limited_domains: set[str] = set()
@@ -707,11 +714,15 @@ def stage3_run(
                 print(f"[Stage 3] {resolved} parked question(s) can now be answered from your facts and resumes; {requeued} job(s) queued again.")
         except Exception as e:                       # never let housekeeping stop a cycle
             print(f"[Stage 3] Could not re-check the parked questions ({type(e).__name__}: {e}).")
+    location_cfg = {**DEFAULT_LOCATION_CFG, **((cfg.get("stage2") or {}).get("location") or {})}
+    candidate = candidate_from(facts, profile) if location_cfg["enabled"] else None
+    jobs = prioritize(jobs, location_cfg)            # stage2.location.preferred first (the queue comes out of the database by score only)
     fit_gate = None
     if fit_cfg["enabled"]:
         fit_gate = build_fit_gate(
             FitScorer(profile, facts, llm_cfg, fit_cfg, state),
             lambda j: Path("applications") / _safe_dirname(str(j.get("id", j["apply_url"]))),
+            location_check=(lambda j, text: location_verdict({**j, "description": text}, candidate, location_cfg)) if candidate else None,
         )
 
     try:
