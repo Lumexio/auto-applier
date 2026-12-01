@@ -32,6 +32,15 @@ class Rules:
         instructions.set_text("")
 
 
+def config_file(folder: Path, cfg: dict) -> Path:
+    """``cfg`` written as the YAML file a daemon is started with (a cycle re-reads it)."""
+    import yaml
+
+    path = folder / "config.test.yaml"
+    path.write_text(yaml.safe_dump(cfg), encoding="utf-8")
+    return path
+
+
 def written(root: Path, text: str) -> dict:
     (root / "agent-instructions.md").write_text(text, encoding="utf-8")
     return {"paths": {"source_dir": str(root)}}
@@ -72,6 +81,7 @@ def test_the_file_is_read_again_when_a_cycle_starts():
         cfg = written(Path(d), "Be brief.")
         daemon = Daemon.__new__(Daemon)
         daemon.config = cfg
+        daemon.config_path = config_file(Path(d), cfg)          # each cycle reads the config file again
         with patch.object(Daemon, "load_or_generate_profile", side_effect=RuntimeError("stop here")):
             try:
                 daemon.run_cycle()
