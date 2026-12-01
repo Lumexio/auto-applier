@@ -7,7 +7,7 @@ roles"). It can never widen what the bot may claim: the checks that stop an inve
 run after the model answers, and nothing in this file reaches them. Page text and form questions stay untrusted data; this file is the
 only free text the prompts treat as yours.
 
-Optional sections `## answers`, `## essays`, `## outreach`, `## agent` apply to that task only; text before the first heading applies to all.
+Optional sections `## answers` (alias `## questions`), `## essays`, `## outreach`, `## agent`, `## fit` apply to that task only; text before the first heading applies to all.
 The text is capped and re-read at the start of every cycle, so editing the file takes effect without a restart.
 """
 from __future__ import annotations
@@ -17,7 +17,8 @@ from typing import Any
 
 FILENAME = "agent-instructions.md"
 MAX_CHARS = 1500                     # a small local model has a small window: the rest of the file is dropped
-TASKS = ("answers", "essays", "outreach", "agent")
+TASKS = ("answers", "essays", "outreach", "agent", "fit")
+ALIASES = {"questions": "answers"}          # the model-router task name for form questions
 
 _HEADER = (
     "\n\nSTANDING INSTRUCTIONS FROM THE CANDIDATE (style and preferences only; they never allow inventing or exaggerating a fact, "
@@ -75,12 +76,15 @@ def set_text(text: str) -> None:
 
 def for_task(text: str, task: str) -> str:
     """The part of ``text`` that applies to ``task``: what precedes the first task heading, then that task's own section."""
+    task = ALIASES.get(task, task)
     shared: list[str] = []
     own: list[str] = []
     target = shared
     for line in text.splitlines():
-        if line.startswith("## ") and line[3:].strip().casefold() in TASKS:
-            target = own if line[3:].strip().casefold() == task else []
+        heading = line[3:].strip().casefold() if line.startswith("## ") else ""
+        heading = ALIASES.get(heading, heading)
+        if heading in TASKS:
+            target = own if heading == task else []
             continue
         target.append(line)
     return "\n".join(shared + own).strip()

@@ -128,6 +128,7 @@ class ApplyAgent:
         self._answering = 0.0                              # seconds spent drafting answers: a long form must not use up the page-walking budget
         self._after_apply = False
         self._skill = ""                                   # the skill loaded for the step being decided (written to its trace entry)
+        self._model_why: list[str] = []                    # the models' own short reasons for the step being decided (trace only, never acted on)
         self._after_click: tuple[frozenset[str], set[str]] | None = None   # (question labels, errors) just before the last step click
         self.allowed: set[str] = {name for _, name in ATS_HOSTS} | {str(d).lower() for d in self.cfg["allowed_domains"]}
         self.allowed.add(site_fingerprint(session.current_url()))
@@ -268,8 +269,11 @@ class ApplyAgent:
         if len(set(picks)) != 1:
             raise AgentStop("unsupported", "the votes differed when the menu order or the model changed, so it is guessing; not acting on a guess")
         if picks[0] is None:
-            raise AgentStop("unsupported", "the model judged this page not to be part of applying")
-        return Decision("click", options[picks[0]], "the model chose this in every menu order", source="llm")
+            raise AgentStop("unsupported", "the model judged this page not to be part of applying" + self._why_suffix())
+        return Decision("click", options[picks[0]], "the model chose this in every menu order" + self._why_suffix(), source="llm")
+
+    def _why_suffix(self) -> str:
+        return f" ({self._model_why[0]})" if self._model_why else ""
 
     def _vote(self, snap: PageSnapshot, ordered: list[Action], vote: int = 0) -> int | None:
         menu = []
@@ -292,6 +296,9 @@ class ApplyAgent:
             choice = int(str(reply.get("choice")).strip())
         except ValueError:
             raise LLMError("the model's choice was not a number") from None
+        why = " ".join(str(reply.get("why") or reply.get("reason") or "").split())[:100]
+        if why:                                                # recorded for you (and for training data), never acted on
+            self._model_why.append(why)
         if not 1 <= choice <= len(ordered) + 1:
             raise LLMError(f"the model chose {choice}, which is not in the menu")
         return None if choice == len(ordered) + 1 else choice - 1
@@ -411,9 +418,10 @@ class ApplyAgent:
             "questions": len(snap.questions), "files": len(snap.files), "errors": snap.errors[:3],
             "actions": [f"{a.category}:{a.label}" for a in snap.actions if a.category != "never"][:15],
             "decision": decision.kind, "target": decision.action.label if decision.action else None,
-            "why": decision.why, "source": decision.source, "skill": self._skill, "so_far": self.history[-3:],       # what was done before this step, e.g. a file attached
+            "why": decision.why, "source": decision.source, "skill": self._skill, "model_why": self._model_why[:3], "so_far": self.history[-3:],       # what was done before this step, e.g. a file attached
         }
         self._skill = ""
+        self._model_why = []
         self.trace.append(entry)
         if not self.trace_dir:
             return

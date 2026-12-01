@@ -31,6 +31,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
+import instructions
 from facts import get_path, merged_view
 from llm_client import LLMError, chat_json, context_budget, estimate_tokens, for_task, role_names
 from stage3_apply.ats_handlers.base import FitDisputed, NotAFit
@@ -54,6 +55,11 @@ _SYSTEM = (
     "lacks, an on-site location the candidate cannot reach, or a central required skill the candidate has none of. "
     "Every deal-breaker needs an exact quote from the posting; with no exact quote, do not list it."
 )
+
+
+def _system() -> str:
+    """The judge's rules plus your standing instructions for judging (the `## fit` section of me/agent-instructions.md)."""
+    return instructions.system(_SYSTEM, "fit")
 
 
 @dataclass
@@ -212,6 +218,9 @@ class FitScorer:
         reviewer_model = self._configured_reviewer_model()
         if reviewer_model:                               # a different reviewer is a different process: judge anew (without one the key is unchanged)
             key["r"] = reviewer_model
+        standing = instructions.for_task(instructions.current(), "fit")
+        if standing:                                     # your judging instructions changed: judge anew (without any the key is unchanged)
+            key["i"] = standing
         self.cache_key = hashlib.sha1(json.dumps(key, sort_keys=True).encode("utf-8")).hexdigest()[:20]
 
     # ---- the second opinion -------------------------------------------------
@@ -249,7 +258,7 @@ class FitScorer:
             note = "no second-opinion model is available right now"
         else:
             try:
-                other = self._validate(chat_json(reviewer, _SYSTEM, prompt, max_tokens=280), text_norm)
+                other = self._validate(chat_json(reviewer, _system(), prompt, max_tokens=280), text_norm)
                 note = "" if other else "its reply was unusable"
             except LLMError as e:
                 note = str(e)[:160]
@@ -302,7 +311,7 @@ class FitScorer:
         header = f"{job.get('title', '')} at {job.get('company', '')}".strip()[:140]
         scaffold = f"CANDIDATE:\n{self._candidate}\n\nPOSTING ({header}):\n<<<\n"
         tail = "\n>>>"
-        room = context_budget(self.llm_cfg) - 280 - estimate_tokens(_SYSTEM) - estimate_tokens(scaffold + tail)
+        room = context_budget(self.llm_cfg) - 280 - estimate_tokens(_system()) - estimate_tokens(scaffold + tail)
         max_chars = int(room * 3.5 * 0.9)
         return None if max_chars < 800 else scaffold + condense(text, max_chars) + tail
 
@@ -336,7 +345,7 @@ class FitScorer:
             return FitResult("unknown", summary="context window too small to judge a posting", error="context_too_small", model=model)
 
         try:
-            data = chat_json(self.llm_cfg, _SYSTEM, prompt, max_tokens=280)
+            data = chat_json(self.llm_cfg, _system(), prompt, max_tokens=280)
         except LLMError as e:
             return FitResult("unknown", summary=f"model unavailable: {e}"[:200], error="llm_error", model=model)
 

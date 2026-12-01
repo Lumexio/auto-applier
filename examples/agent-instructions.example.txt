@@ -9,7 +9,12 @@ Prefer concrete results over adjectives.
 Open with what the team builds, not with me. Two short paragraphs at most.
 
 ## outreach
-One friendly sentence about why the role fits; do not ask for a referral.
+Sound like a peer, not a cover letter: casual, confident, human. Never "I am writing to express my interest".
+One hook (the team, the product, or the one project of mine that matches the posting), then one easy ask
+("happy to share more if useful", "open to a quick chat?"). No referral requests, no flattery, no emoji.
+
+## fit
+Treat "agency" or "consultancy" roles as a weaker fit unless the posting names the client work.
 
 ## agent
 When two buttons both look right, prefer the one that keeps me on the company's own site.
