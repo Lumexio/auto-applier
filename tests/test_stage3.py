@@ -205,3 +205,21 @@ def test_firefox_browser_engine_configuration():
     assert "firefox" in str(firefox_profile)
 
 
+
+
+def test_linkedin_does_not_report_prepared_when_no_application_step_appears(sample_profile, fake_session):
+    from stage3_apply.ats_handlers import UnsupportedForm
+    fake_session._present = {"button:has-text('Easy Apply')"}
+    handler = LinkedInHandler(fake_session)
+    handler.agent_cfg = {"takeover": False}
+    with pytest.raises(UnsupportedForm):
+        handler.prepare(sample_profile, {'id': '42', 'apply_url': 'https://www.linkedin.com/jobs/view/42'})
+
+
+def test_linkedin_follows_reminder_before_preparing(sample_profile, fake_session):
+    fake_session._present = {"button:has-text('Easy Apply')", "a:has-text('Continue applying')", "button:has-text('Submit application')"}
+    handler = LinkedInHandler(fake_session)
+    prep = handler.prepare(sample_profile, {'id': '42', 'apply_url': 'https://www.linkedin.com/jobs/view/42'})
+    assert prep.ats == 'linkedin'
+    assert ('click', "a:has-text('Continue applying')") in fake_session.actions
+    assert not any(a[0] == 'click' and 'Submit application' in a[1] for a in fake_session.actions)

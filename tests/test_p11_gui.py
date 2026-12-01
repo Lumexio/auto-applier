@@ -82,7 +82,7 @@ def test_inbox_lists_everything_that_needs_a_person_and_counts_it():
         c = ib["counts"]
         assert c["questions"] == len(ib["questions"]) and c["fit"] == 1 and c["apply_by_hand"] == 2 and c["verify"] == 1
         assert c["outreach"] == 2 == len(ib["outreach"]) and c["outreach_approved"] == 0, "the demo project has two drafted messages waiting"
-        assert c["needs_you"] == c["questions"] + c["fit"] + c["apply_by_hand"] + c["verify"] + c["other"] + c["outreach"] + len(ib["probation"])
+        assert c["needs_you"] == c["questions"] + c["fit"] + c["apply_by_hand"] + c["verify"] + c["other"] + c["outreach"] + c["unconfirmed"] + len(ib["probation"])
 
 
 def test_what_is_parked_for_other_reasons_is_not_listed_twice():
@@ -731,3 +731,48 @@ def test_the_launchers_start_stop_and_report_the_web_interface_where_the_server_
     assert desk.count('"-Pane", "Gui"') == 2, "no browser launch may sit outside the -NoGui guard"
     bat = (ROOT / "gui.bat").read_bytes()
     assert b"\r\n" in bat and b"python -m gui --open %*" in bat and b'cd /d "%~dp0"' in bat
+
+
+def test_dry_run_drafts_appear_without_creating_application_attempts():
+    with project() as desk:
+        with desk.writer() as s:
+            row = s.conn.execute("SELECT id FROM jobs WHERE id NOT IN (SELECT job_id FROM applications) LIMIT 1").fetchone()
+            if row is None:
+                row = s.conn.execute("SELECT id FROM jobs LIMIT 1").fetchone()
+                s.conn.execute("DELETE FROM applications WHERE job_id = ?", (row[0],))
+                s.conn.commit()
+            job_id = row[0]
+            s.log_event('INFO', 'stage3', 'dry_run_prepared', '{}', job_id=job_id)
+            s.log_event('INFO', 'stage3', 'dry_run_prepared', '{}', job_id=job_id)
+        before = application(desk, job_id)
+        drafts = [d for d in desk.inbox()['drafts'] if d['job_id'] == job_id]
+        assert len(drafts) == 1
+        assert drafts[0]['snapshot'] is False
+        assert application(desk, job_id) == before
+
+
+def test_worker_buttons_use_the_project_control_and_outcomes_show_reasons():
+    from unittest.mock import patch
+    with project() as desk:
+        with patch('gui.service.worker_control.control', return_value='Run requested.') as control:
+            result = desk.act('worker', {'command': 'run_now'})
+            control.assert_called_once_with(desk.root, desk.db_path, 'run_now')
+            assert result['ok']
+        outcomes = desk.overview()['outcomes']
+        assert outcomes
+        assert all(r['status'] and r['detail'] for r in outcomes)
+
+
+def test_application_lists_keep_confirmed_uncertain_and_failed_jobs_separate():
+    with project() as desk:
+        ib = desk.inbox()
+        assert all(r['status'] == 'submitted' for r in ib['submitted'])
+        assert all(r['status'] in ('skipped', 'duplicate') for r in ib['skipped'])
+        applied = {r['job_id'] for r in ib['submitted']}
+        uncertain = {r['job_id'] for r in ib['unconfirmed']}
+        failed = {r['job_id'] for r in ib['failed']}
+        assert applied and uncertain and failed
+        assert not applied & (uncertain | failed)
+        assert not uncertain & failed
+        assert ib['counts']['submitted'] == len(applied)
+        assert ib['counts']['needs_you'] >= len(uncertain)

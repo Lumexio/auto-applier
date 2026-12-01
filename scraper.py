@@ -8,6 +8,7 @@ import json
 import re
 import time
 import urllib.request
+from html.parser import HTMLParser
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -165,6 +166,42 @@ def _handshake_location(meta_lines: list[str]) -> str:
     return ""
 
 
+class _LinkedInComponentCards(HTMLParser):
+    """Collect current LinkedIn button cards, including nested duplicate keys."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.cards: list[tuple[str, str]] = []
+        self.depth = 0
+        self.job_id = ""
+        self.parts: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if not self.depth and tag == "div":
+            match = re.fullmatch(r"job-card-component-ref-(\d+)", dict(attrs).get("componentkey") or "")
+            if match:
+                self.job_id = match.group(1)
+                self.parts = []
+                self.depth = 1
+                return
+        if self.depth:
+            if tag == "div":
+                self.depth += 1
+            self.parts.append(self.get_starttag_text())
+
+    def handle_endtag(self, tag: str) -> None:
+        if self.depth:
+            self.parts.append(f"</{tag}>")
+            if tag == "div":
+                self.depth -= 1
+                if not self.depth:
+                    self.cards.append((self.job_id, "".join(self.parts)))
+
+    def handle_data(self, data: str) -> None:
+        if self.depth:
+            self.parts.append(html_lib.escape(data))
+
+
 def parse_jobs_from_html(html: str, base_url: str = "") -> list[dict[str, Any]]:
     """Extract job postings from raw HTML using JSON-LD, platform job cards, and anchor tags."""
     import urllib.parse
@@ -233,6 +270,26 @@ def parse_jobs_from_html(html: str, base_url: str = "") -> list[dict[str, Any]]:
         except Exception:
             pass
 
+    # Current LinkedIn cards are buttons rather than links. Parse their stable
+    # component keys before the legacy links so metadata stays with its own job.
+    if host == "linkedin.com" or host.endswith(".linkedin.com"):
+        cards = _LinkedInComponentCards()
+        cards.feed(html)
+        for job_id, fragment in cards.cards:
+            clean_url = f"https://www.linkedin.com/jobs/view/{job_id}"
+            lines = dedupe_consecutive([_DECOR_SUFFIX.sub("", ln).strip() for ln in text_lines(fragment)])
+            if clean_url in seen_urls or len(lines) < 3:
+                continue
+            title, company, location = clean_title(lines[0]), lines[1], clean_location(lines[2])
+            if not title or not company:
+                continue
+            seen_urls.add(clean_url)
+            card_text = " ".join(lines)
+            jobs.append(_job(id=job_id, title=title, company=company, location=location,
+                             apply_url=clean_url, source="linkedin",
+                             remote="remote" in location.lower(),
+                             posted_at=parse_posted_age(card_text), **_salary_fields(card_text)))
+
     # 2. LinkedIn job cards (handles /jobs/view/\d+ and currentJobId=\d+)
     li_matches = list(
         re.finditer(
@@ -262,6 +319,8 @@ def parse_jobs_from_html(html: str, base_url: str = "") -> list[dict[str, Any]]:
             lines = dedupe_consecutive(lines + [_DECOR_SUFFIX.sub("", ln) for ln in text_lines(tail)])
 
         content_lines = [ln for ln in lines if not _BADGE.search(ln)]
+        if not content_lines:
+            continue
         title = clean_title(content_lines[0]) if content_lines else "LinkedIn Role"
         company, location = _company_and_location(content_lines[1:], UNKNOWN_LINKEDIN_COMPANY)
         if company.casefold() == title.casefold():
@@ -427,6 +486,11 @@ def fetch_browser_jobs(
         page = context.pages[0] if context.pages else context.new_page()
         try:
             page.goto(url, wait_until="domcontentloaded", timeout=25000)
+            if urllib.parse.urlparse(url).hostname in ("www.linkedin.com", "linkedin.com"):
+                try:
+                    page.wait_for_selector('[componentkey^="job-card-component-ref-"], a[href*="/jobs/view/"]', timeout=12000)
+                except Exception:
+                    pass  # Sign-in walls and empty searches still use the normal parser.
             page.wait_for_timeout(2000)
             try:
                 page.evaluate("window.scrollTo(0, document.body.scrollHeight / 2)")
