@@ -237,11 +237,17 @@ def test_the_daemon_configures_retrieval_when_a_cycle_starts_and_the_shipped_con
     assert shipped["retrieval"]["mode"] == "hybrid" and shipped["retrieval"]["embedding_model"] == "nomic-embed-text"
     daemon = Daemon.__new__(Daemon)
     daemon.config = {"retrieval": {"mode": "hybrid", "embedding_model": "my-model"}, "llm": {"endpoint": "http://localhost:1/v1"}}
-    with patch.object(Daemon, "load_or_generate_profile", side_effect=RuntimeError("stop here")):
-        try:
-            daemon.run_cycle()
-        except RuntimeError:
-            pass
+    import tempfile
+
+    from tests.test_p21_instructions import config_file
+
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as d:
+        daemon.config_path = config_file(Path(d), daemon.config)          # each cycle reads the config file again
+        with patch.object(Daemon, "load_or_generate_profile", side_effect=RuntimeError("stop here")):
+            try:
+                daemon.run_cycle()
+            except RuntimeError:
+                pass
     assert retrieval.mode() == "hybrid" and retrieval._settings["embedding_model"] == "my-model" and retrieval._settings["endpoint"] == "http://localhost:1/v1"
     retrieval.reset()
     assert retrieval.mode() == "keyword"
