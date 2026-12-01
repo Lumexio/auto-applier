@@ -565,8 +565,8 @@ def test_a_form_that_rejects_the_submit_or_a_step_is_detected_and_the_site_recor
         assert res.ok and res.confirmed is False and "Referral code is required" in res.evidence
         assert env.ats.applications == []
 
-        sc = env.fresh()                                                                     # the same, discovered on a NEXT click mid-wizard
-        e = expect(NeedsHumanInput, lambda: sc.run("/apply/strict"))
+        sc = env.fresh()                                                                     # the same, discovered on a NEXT click mid-wizard:
+        e = expect(UnsupportedForm, lambda: sc.run("/apply/strict"))                         # a refusal the site words itself is a failed form, not a question to park
         assert "Employee ID is required" in str(e)
         assert [p for m, p in env.ats.hits if m == "POST"] == ["/apply/strict/next"]         # one rejection, not a retry loop
 

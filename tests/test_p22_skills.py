@@ -96,13 +96,17 @@ def test_your_own_skills_come_from_the_source_folder_and_replace_a_built_in_of_t
 def test_the_daemon_loads_the_skills_when_a_cycle_starts():
     from daemon import Daemon
 
+    from tests.test_p21_instructions import config_file
+
     daemon = Daemon.__new__(Daemon)
     daemon.config = {"paths": {"source_dir": "nowhere"}}
-    with patch.object(Daemon, "load_or_generate_profile", side_effect=RuntimeError("stop here")):
-        try:
-            daemon.run_cycle()
-        except RuntimeError:
-            pass
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as d:
+        daemon.config_path = config_file(Path(d), daemon.config)          # each cycle reads the config file again
+        with patch.object(Daemon, "load_or_generate_profile", side_effect=RuntimeError("stop here")):
+            try:
+                daemon.run_cycle()
+            except RuntimeError:
+                pass
     assert {s.name for s in agent_skills.available()} >= {"landing-page", "account-wall"}
     agent_skills.set_skills([])
 
