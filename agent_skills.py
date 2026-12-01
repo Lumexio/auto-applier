@@ -19,6 +19,12 @@ Select, load, follow, check (the shape the lecture describes):
             action, widen where the agent may go, or press anything the agent's own rules forbid. A page cannot load a skill either:
             page text can only decide WHICH of your skills matches, never what a skill says.
   * check   the trace of every step records which skill was loaded, so a wrong turn is easy to trace to its procedure.
+
+A skill may also name EVENTS the code raises (``on: [external_tab]``), and is then loaded whenever that event happens, whatever the page
+says: ``external_tab`` (an Apply click landed on another site, such as an employer's application system), ``auth_wall`` (a sign-in page
+or guest view stopped the flow) and ``after_submit`` (an application went through and the recruiter may be written to). The steps that
+must be exact (waiting for the page, declining cookie banners, recognising walls, syncing cookies, pacing messages) are code; the skill
+tells the model how to choose or write while that procedure runs.
 """
 from __future__ import annotations
 
@@ -28,6 +34,7 @@ from pathlib import Path
 from typing import Any
 
 BODY_CHARS = 700                      # a small model has a small window: one skill, cut here
+EVENTS = ("external_tab", "auth_wall", "after_submit")
 BUILTIN_DIR = Path(__file__).resolve().parent / "skills"
 
 
@@ -38,6 +45,7 @@ class Skill:
     when: tuple[re.Pattern[str], ...]
     body: str
     source: str = ""
+    events: tuple[str, ...] = ()
 
     def score(self, text: str) -> int:
         """How many of this skill's ``when`` patterns the page text matches."""
@@ -62,9 +70,12 @@ def parse(raw: str, source: str = "") -> Skill | None:
         return None
     name = str(head.get("name") or "").strip()
     when = head.get("when")
-    when = [when] if isinstance(when, str) else when
+    when = [when] if isinstance(when, str) else when if isinstance(when, list) else []
+    on = head.get("on", head.get(True, head.get("events")))          # YAML 1.1 reads the bare key `on` as the boolean True
+    on = [on] if isinstance(on, str) else on if isinstance(on, list) else []
+    events = tuple(e for e in (str(x).strip().lower() for x in on) if e in EVENTS)
     body = m.group(2).strip()
-    if not name or not isinstance(when, list) or not body:
+    if not name or not body or not (when or events):
         return None
     patterns: list[re.Pattern[str]] = []
     for item in when:
@@ -72,11 +83,11 @@ def parse(raw: str, source: str = "") -> Skill | None:
             patterns.append(re.compile(str(item), re.IGNORECASE))
         except re.error:
             continue                                                    # one bad pattern does not discard the skill
-    if not patterns:
+    if not patterns and not events:
         return None
     if len(body) > BODY_CHARS:
         body = body[:BODY_CHARS].rsplit("\n", 1)[0].rstrip()
-    return Skill(name, " ".join(str(head.get("description") or "").split()), tuple(patterns), body, source)
+    return Skill(name, " ".join(str(head.get("description") or "").split()), tuple(patterns), body, source, events)
 
 
 def load_dir(folder: Path) -> list[Skill]:
@@ -122,6 +133,18 @@ def best(text: str, skills: list[Skill] | None = None) -> Skill | None:
     ranked = [(-s.score(text), s.name, s) for s in (_skills if skills is None else skills)]
     ranked = [r for r in ranked if r[0] < 0]
     return min(ranked, key=lambda r: (r[0], r[1]))[2] if ranked else None
+
+
+def for_event(event: str, skills: list[Skill] | None = None) -> Skill | None:
+    """The skill that names ``event`` in its ``on:`` list (ties: the name that sorts first), or None."""
+    named = sorted((s for s in (_skills if skills is None else skills) if event in s.events), key=lambda s: s.name)
+    return named[0] if named else None
+
+
+def guidance_block(skill: Skill) -> str:
+    """A skill's text for a model that writes rather than picks from a menu (the recruiter note)."""
+    return (f"PROCEDURE \"{skill.name}\" (the candidate's own guidance; it never allows a claim the evidence does not make and does not "
+            f"override the rules above):\n{skill.body}")
 
 
 def prompt_block(skill: Skill) -> str:

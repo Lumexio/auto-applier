@@ -243,6 +243,13 @@ CREATE TABLE IF NOT EXISTS site_clean_runs (
     PRIMARY KEY (site_key, job_id)
 );
 
+-- Applications in a row that failed on a site type since its last success (agent.probation.demote_after_failures).
+CREATE TABLE IF NOT EXISTS site_failure_streak (
+    site_key   TEXT PRIMARY KEY,
+    streak     INTEGER NOT NULL DEFAULT 0,
+    updated_at TEXT NOT NULL
+);
+
 -- Your decision on a posting the fit models vetoed or disagreed about (python fit_review.py). It wins over the models from then on.
 CREATE TABLE IF NOT EXISTS fit_overrides (
     job_id     TEXT PRIMARY KEY,

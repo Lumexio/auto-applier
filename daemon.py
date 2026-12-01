@@ -24,6 +24,7 @@ from state import StateStore
 from import_profile import sync_system_firefox_profile
 import daemon_status
 import agent_skills
+import auth_recovery
 import instructions
 import retrieval
 import llm_client
@@ -318,12 +319,18 @@ class Daemon:
                 should_stop=lambda: not self.running,
                 on_tick=self._beat,
             )
+            try:                                                     # stage 3's browser is closed now: the only safe moment to copy sign-ins into it
+                auth_recovery.after_cycle(self.state, self.config, run_id)
+            except Exception as e:
+                print(f"[Auth] Could not check for sign-in walls ({type(e).__name__}: {e}).")
 
             if self.running and not dry_run:
                 # After stage 3, each in the bot's own browser and never able to fail a cycle: a second look at applications that were sent but never
                 # confirmed, then the messages to recruiters that you approved.
+                confirmed_hook = reverify.outreach_hook(self.config, profile)       # None unless outreach is on for confirmed re-checks
                 for tag, what, work in (
-                    ("Reverify", "look at the unconfirmed applications again", reverify.run),
+                    ("Reverify", "look at the unconfirmed applications again",
+                     (lambda st, cfg, **kw: reverify.run(st, cfg, after_confirmed=confirmed_hook, **kw))),
                     ("Outreach", "send the approved messages", outreach_queue.send_approved),
                 ):
                     if not self.running:

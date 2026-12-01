@@ -175,6 +175,16 @@ class FakeATS:
                 "<h1>Apply: Senior Backend Engineer</h1>"
                 + self._single("/apply/single/submit").replace('<button type="submit">', '<button type="button" onclick="showPuzzle()">')   # the puzzle comes instead of the send
                 + INVISIBLE_RECAPTCHA + SHOW_PUZZLE)),
+            # Walls only the candidate can pass: a new account with a password, a code sent to the mailbox.
+            "/jobs/new-account": lambda: layout("Create your candidate account", (
+                '<h1>Create your candidate account</h1><form method="post" action="/register"><div class="f"><label for="e">Email</label><input id="e" name="email"></div>'
+                '<div class="f"><label for="p">Create a password</label><input id="p" name="password" type="password"></div>'
+                '<div class="f"><label for="p2">Confirm password</label><input id="p2" name="password2" type="password"></div><button type="submit">Create account</button></form>')),
+            "/jobs/email-code": lambda: layout("Verify your email", (
+                '<h1>Verify your email</h1><p>We have sent a 6-digit verification code to your email. Enter the code we sent to continue.</p>'
+                '<form method="post" action="/verify"><div class="f"><label for="c">Code</label><input id="c" name="code"></div><button type="submit">Verify</button></form>')),
+            # A job board whose Apply link goes to the employer's application system on another host (here: localhost instead of 127.0.0.1).
+            "/jobs/away": lambda: layout("Senior Backend Engineer", self._job(f"http://localhost:{self.port}/apply/1", "Apply for this job")),
             "/jobs/offsite-link": lambda: layout("Senior Backend Engineer", f'<h1>Senior Backend Engineer</h1><a href="http://localhost:{self.port}/apply/1">Continue</a>'),
             "/jobs/hop": lambda: layout("Senior Backend Engineer", '<h1>Senior Backend Engineer</h1><form method="post" action="/hop/go"><button type="submit">Continue</button></form>'),
             "/apply/1": lambda: self._wizard_step1(),

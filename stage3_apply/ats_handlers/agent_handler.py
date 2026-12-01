@@ -15,6 +15,7 @@ from page_state import take_snapshot
 
 from ..confirm import looks_submitted
 from .base import (
+    AccountRequired,
     BaseHandler,
     CaptchaEncountered,
     DuplicateApplication,
@@ -78,6 +79,8 @@ class AgentHandler(BaseHandler):
             return CaptchaEncountered(reason)
         if stop.kind == "login":
             return LoginRequired(reason)
+        if stop.kind in ("account", "email_code"):
+            return AccountRequired(reason, stop.kind)
         if stop.kind == "needs_input":
             return NeedsHumanInput([{"label": g, "kind": "text", "options": [], "reason": stop.reason} for g in (stop.gaps or [stop.reason])])
         return UnsupportedForm(reason)
@@ -115,7 +118,7 @@ class AgentHandler(BaseHandler):
             fresh = [e for e in snap.errors if e not in self._errors_before]
             if fresh:
                 return False, "form rejected the submit: " + "; ".join(fresh[:3])
-            if snap.page_type in ("closed", "already_applied", "login", "captcha"):
+            if snap.page_type in ("closed", "already_applied", "login", "captcha", "account", "email_code"):
                 seen = f" ({snap.captcha_detail})" if snap.page_type == "captcha" and snap.captcha_detail else ""
                 return None, f"after submitting, the page became: {snap.page_type}{seen}"
             self.session.wait_for_timeout(500)

@@ -20,6 +20,7 @@ from resume_facts import ensure_derived
 from sites import DEFAULT_PROBATION, site_fingerprint
 
 from .ats_handlers import (
+    AccountRequired,
     AgentHandler,
     CaptchaEncountered,
     DuplicateApplication,
@@ -515,9 +516,21 @@ def _handle_recruiter_outreach(
 
 def _count_clean_run(state: Any, page_url: str, job_id: str, probation: dict[str, Any]) -> None:
     site_key = site_fingerprint(page_url)
+    state.record_site_success(site_key)
     if state.record_clean_run(site_key, job_id, probation["clean_runs_to_trust"]):
         released = state.release_probation(site_key)
         print(f"[Probation] '{site_key}' is now trusted after {probation['clean_runs_to_trust']} clean runs; {released} parked job(s) released.")
+
+
+def _count_failure(state: Any, session: Any, probation: dict[str, Any]) -> None:
+    """A failed application: after ``demote_after_failures`` in a row, a site that EARNED trust goes back on probation (your approval stays)."""
+    try:
+        site_key = site_fingerprint(session.current_url())
+    except Exception:
+        return
+    if state.record_site_failure(site_key, int(probation.get("demote_after_failures", 0) or 0), probation["clean_runs_to_trust"]):
+        print(f"[Probation] '{site_key}' failed {probation['demote_after_failures']} applications in a row: back on probation. Its next "
+              f"applications are filled in for review, not submitted, until it earns trust again or you approve it (python sites.py approve {site_key}).")
 
 
 def _hold_for_probation(
@@ -525,6 +538,7 @@ def _hold_for_probation(
 ) -> None:
     """Park a fully prepared application: it is ready to submit, but this kind of site has not earned that yet."""
     newly_trusted = state.record_clean_run(site_key, job_id, probation["clean_runs_to_trust"])
+    state.record_site_success(site_key)
     clean = state.conn.execute("SELECT COUNT(*) FROM site_clean_runs WHERE site_key = ?", (site_key,)).fetchone()[0]
     note = (
         f"probation: '{site_key}' has not been approved yet ({clean}/{probation['clean_runs_to_trust']} clean runs). "
@@ -878,6 +892,7 @@ def stage3_run(
                     limiter.record(url, job_id)
                     if outcome == "submitted" and state:
                         state.record_site_submission(site_key)         # proof that this kind of site works end to end
+                        state.record_site_success(site_key)
                     if outcome == "submitted":  # never tell a recruiter "I applied" for an unconfirmed attempt
                         _handle_recruiter_outreach(session, job, profile, state, job_id, app_dir, cfg, is_dry_run=False)
 
@@ -900,6 +915,13 @@ def stage3_run(
                               f"python daemon.py --login https://{domain}/login")
                         if state:
                             state.log_event("WARN", "stage3", "signed_out", json.dumps({"site": domain, "postings": walls}), run_id=run_id, job_id=job_id)
+                except AccountRequired as e:
+                    # Something only you can do (an account with a password, a code from your mailbox): parked with the page's address, and
+                    # never counted as an expired session. The error code keeps it from being retried until you decide (web interface: Failed).
+                    print(f"[Stage 3] {job['title']} @ {job['company']}: {e}. Parked for you.")
+                    _save_failure_evidence(session, app_dir, e.kind, e)
+                    if tx:
+                        tx.mark("skipped", ats=handler.name, error=str(e)[:300], error_code=f"{e.kind}_required")
                 except DuplicateApplication:
                     print(f"[Stage 3] Duplicate detected for {job['title']} @ {job['company']}.")
                     if tx:
@@ -940,6 +962,8 @@ def stage3_run(
                     # unknown outcome must block retries (unconfirmed) rather than invite a duplicate.
                     may_have_submitted = submit_attempted and not isinstance(e, UnsupportedForm)
                     _save_failure_evidence(session, app_dir, "unconfirmed" if may_have_submitted else "failed", e)
+                    if state and probation["enabled"] and not may_have_submitted:
+                        _count_failure(state, session, probation)
                     if tx:
                         tx.mark("unconfirmed" if may_have_submitted else "failed", ats=handler.name, error=str(e))
                 finally:

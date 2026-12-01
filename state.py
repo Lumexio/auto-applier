@@ -671,7 +671,7 @@ class StateStore:
         (signed out, a CAPTCHA, an error) are not held against it and do not delay the next one (``last_look``)."""
         cur = self.conn.execute(
             """
-            SELECT j.id AS job_id, j.title, j.company, j.apply_url, j.source, a.ats, a.started_at, a.error_message,
+            SELECT j.id AS job_id, j.title, j.company, j.apply_url, j.source, j.description, a.ats, a.started_at, a.error_message,
                    (SELECT COUNT(*) FROM reverify_checks c WHERE c.job_id = j.id AND c.result = 'not_seen') AS misses,
                    (SELECT MAX(c.checked_at) FROM reverify_checks c WHERE c.job_id = j.id AND c.result IN ('not_seen','error')) AS last_look,
                    (SELECT c.result || ': ' || COALESCE(c.note, '') FROM reverify_checks c WHERE c.job_id = j.id ORDER BY c.id DESC LIMIT 1) AS last_result
@@ -753,6 +753,37 @@ class StateStore:
             (site_key, utc_now()),
         )
         self.conn.commit()
+
+    def record_site_success(self, site_key: str) -> None:
+        """A clean run or a submission on this site type: its failure streak starts again from zero."""
+        self.conn.execute("DELETE FROM site_failure_streak WHERE site_key = ?", (site_key,))
+        self.conn.commit()
+
+    def record_site_failure(self, site_key: str, demote_after: int, clean_needed: int = 3) -> bool:
+        """One more application in a row that failed on this site type. True when that put an EARNED trust back on probation.
+
+        Only trust the site earned (clean runs, confirmed submissions) is taken back; your own approval never is. ``demote_after`` 0 = never.
+        """
+        self.conn.execute(
+            """
+            INSERT INTO site_failure_streak(site_key, streak, updated_at) VALUES (?, 1, ?)
+            ON CONFLICT(site_key) DO UPDATE SET streak = streak + 1, updated_at = excluded.updated_at
+            """,
+            (site_key, utc_now()),
+        )
+        streak = self.conn.execute("SELECT streak FROM site_failure_streak WHERE site_key = ?", (site_key,)).fetchone()[0]
+        approved = self.conn.execute("SELECT approved FROM site_trust WHERE site_key = ?", (site_key,)).fetchone()
+        demote = demote_after > 0 and streak >= demote_after and not (approved and approved[0]) and self.site_is_trusted(site_key, clean_needed)
+        if demote:
+            self.conn.execute("UPDATE site_trust SET confirmed_submissions = 0, updated_at = ? WHERE site_key = ?", (utc_now(), site_key))
+            self.conn.execute("DELETE FROM site_clean_runs WHERE site_key = ?", (site_key,))
+            self.conn.execute("DELETE FROM site_failure_streak WHERE site_key = ?", (site_key,))
+        self.conn.commit()
+        return demote
+
+    def site_failure_streak(self, site_key: str) -> int:
+        row = self.conn.execute("SELECT streak FROM site_failure_streak WHERE site_key = ?", (site_key,)).fetchone()
+        return int(row[0]) if row else 0
 
     def release_probation(self, site_key: str) -> int:
         """Forget the probation parking of this site's jobs so they can be queued (and now submitted) again."""

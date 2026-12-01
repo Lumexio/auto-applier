@@ -8,6 +8,9 @@ site type is on **probation** until it has earned trust: the application is fill
   * it has been filled in cleanly for ``clean_runs_to_trust`` different jobs (dry runs count), or
   * one application there has already been confirmed as submitted.
 
+Trust a site EARNED is taken back after ``demote_after_failures`` failed applications in a row there (the site changed, or the agent
+keeps getting it wrong); your own approval is never taken back.
+
     python sites.py list                  every site type seen, its trust state, and what is waiting on it
     python sites.py approve <site>        trust it, and release the jobs that were parked on probation
     python sites.py revoke <site>         put it back on probation
@@ -31,7 +34,7 @@ ATS_HOSTS = (
 )
 _SECOND_LEVEL = {"co", "com", "org", "net", "gov", "edu", "ac"}
 
-DEFAULT_PROBATION = {"enabled": True, "clean_runs_to_trust": 3}
+DEFAULT_PROBATION = {"enabled": True, "clean_runs_to_trust": 3, "demote_after_failures": 3}
 
 
 def site_fingerprint(url: str) -> str:
@@ -76,10 +79,11 @@ def main(argv: list[str] | None = None) -> int:
             if not rows:
                 print("No site has been seen yet.")
                 return 0
-            print(f"{'site':26s} {'state':10s} {'clean runs':>10s} {'submitted':>9s}  parked on probation")
+            print(f"{'site':26s} {'state':10s} {'clean runs':>10s} {'submitted':>9s} {'failing':>7s}  parked on probation")
             for r in rows:
                 state = "trusted" if store.site_is_trusted(r["site_key"], needed) else "probation"
-                print(f"{r['site_key']:26s} {state:10s} {r['clean_runs']:>6d}/{needed:<3d} {r['confirmed_submissions']:>9d}  {r['parked']}")
+                print(f"{r['site_key']:26s} {state:10s} {r['clean_runs']:>6d}/{needed:<3d} {r['confirmed_submissions']:>9d} "
+                      f"{store.site_failure_streak(r['site_key']):>7d}  {r['parked']}")
             print("\nReview what a site would submit in applications/<job id>/ (form_snapshot.png, answers.json, fit.json), then:"
                   "\n  python sites.py approve <site>")
             return 0

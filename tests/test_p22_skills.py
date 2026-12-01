@@ -65,7 +65,8 @@ def test_the_best_match_wins_ties_go_to_the_first_name_and_no_match_loads_nothin
 
 def test_the_built_in_skills_load_each_fits_its_page_and_none_fits_an_ordinary_form():
     names = {s.name: s for s in agent_skills.load_dir(agent_skills.BUILTIN_DIR)}
-    assert set(names) == {"landing-page", "apply-on-company-site", "assessment-or-video-step", "account-wall", "review-and-consent"}
+    assert set(names) == {"landing-page", "apply-on-company-site", "assessment-or-video-step", "account-wall", "review-and-consent",
+                          "external-ats-explorer", "auth-wall-recovery", "recruiter-outreach-discovery"}   # the last three also load on events
     pages = {
         "landing-page": "Life at Northwind. Learn more. Meet the team. Apply",
         "apply-on-company-site": "You will be redirected. Apply on company site",
@@ -171,4 +172,4 @@ def test_the_skills_are_documented_and_shipped_as_files():
     root = Path(__file__).resolve().parent.parent
     setup = (root / "SETUP.md").read_text(encoding="utf-8")
     assert "SKILL.md" in setup and "me/skills" in setup
-    assert len(list((root / "skills").glob("*/SKILL.md"))) == 5
+    assert len(list((root / "skills").glob("*/SKILL.md"))) == 8

@@ -152,8 +152,11 @@ def run(
     on_tick: Callable[[], None] | None = None,
     now: datetime | None = None,
     pause: Callable[[float], None] = time.sleep,
+    after_confirmed: Callable[[Any, Any, dict[str, Any]], None] | None = None,
 ) -> Summary:
-    """Look at the applications that are due. Opens the bot's browser only when there is something to look at (or uses ``session``)."""
+    """Look at the applications that are due. Opens the bot's browser only when there is something to look at (or uses ``session``).
+
+    ``after_confirmed(session, state, job)`` runs while the browser is still on a posting that now says you applied (see ``outreach_hook``)."""
     opts = settings(cfg)
     summary = Summary()
     if not opts["enabled"]:
@@ -162,11 +165,31 @@ def run(
     if not jobs:
         return summary
     if session is None:
-        return _in_browser(state, cfg or {}, opts, jobs, should_stop, on_tick, pause)
-    return _look_at(session, state, opts, jobs, should_stop, on_tick, pause)
+        return _in_browser(state, cfg or {}, opts, jobs, should_stop, on_tick, pause, after_confirmed)
+    return _look_at(session, state, opts, jobs, should_stop, on_tick, pause, after_confirmed)
 
 
-def _look_at(session: Any, state: Any, opts: dict[str, Any], jobs: list[dict[str, Any]], should_stop, on_tick, pause) -> Summary:
+def outreach_hook(cfg: dict[str, Any] | None, profile: dict[str, Any]) -> Callable[[Any, Any, dict[str, Any]], None] | None:
+    """What to do on a posting that a second look just proved you applied to: the recruiter step stage 3 runs after a confirmed
+    submission (skills/recruiter-outreach-discovery). None when outreach is off or ``outreach.on_unconfirmed`` is false."""
+    import outreach_queue
+
+    opts = outreach_queue.settings(cfg)
+    if not opts.get("enabled") or not opts.get("on_unconfirmed", True):
+        return None
+
+    def hook(session: Any, state: Any, job: dict[str, Any]) -> None:
+        from stage3_apply.run import _handle_recruiter_outreach, _safe_dirname
+
+        job_id = str(job["job_id"])
+        folder = Path("applications") / _safe_dirname(job_id)
+        folder.mkdir(parents=True, exist_ok=True)
+        _handle_recruiter_outreach(session, {**job, "id": job_id}, profile, state, job_id, folder, cfg or {}, is_dry_run=False)
+
+    return hook
+
+
+def _look_at(session: Any, state: Any, opts: dict[str, Any], jobs: list[dict[str, Any]], should_stop, on_tick, pause, after_confirmed=None) -> Summary:
     summary = Summary()
     low, high = (list(opts["delay_seconds"]) + [0, 0])[:2]
     walled: set[str] = set()
@@ -189,6 +212,11 @@ def _look_at(session: Any, state: Any, opts: dict[str, Any], jobs: list[dict[str
                 summary.confirmed += 1
                 print(f"[Reverify] {name}: {outcome.note}. Recorded as submitted.")
                 state.log_event("INFO", "reverify", "confirmed", outcome.note, job_id=job["job_id"])
+                if after_confirmed is not None:
+                    try:
+                        after_confirmed(session, state, job)
+                    except Exception as e:                   # the recruiter step must never undo or block the confirmation
+                        print(f"[Reverify] {name}: the recruiter step failed ({type(e).__name__}: {e}).")
         elif outcome.result in ("signed_out", "blocked"):
             walled.add(site)
             summary.skipped_sites.append(site)
@@ -201,10 +229,10 @@ def _look_at(session: Any, state: Any, opts: dict[str, Any], jobs: list[dict[str
     return summary
 
 
-def _in_browser(state: Any, cfg: dict[str, Any], opts: dict[str, Any], jobs: list[dict[str, Any]], should_stop, on_tick, pause) -> Summary:
+def _in_browser(state: Any, cfg: dict[str, Any], opts: dict[str, Any], jobs: list[dict[str, Any]], should_stop, on_tick, pause, after_confirmed=None) -> Summary:
     print(f"[Reverify] Looking at {len(jobs)} unconfirmed application(s) again.")
     summary = bot_browser.run_with_session(
-        cfg, bool(opts["headless"]), lambda session: _look_at(session, state, opts, jobs, should_stop, on_tick, pause), "Reverify")
+        cfg, bool(opts["headless"]), lambda session: _look_at(session, state, opts, jobs, should_stop, on_tick, pause, after_confirmed), "Reverify")
     if summary is None:
         return Summary()
     print(f"[Reverify] Looked at {summary.looked}; {summary.confirmed} now confirmed.")

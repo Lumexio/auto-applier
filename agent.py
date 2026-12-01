@@ -41,6 +41,12 @@ DEFAULT_AGENT_CFG: dict[str, Any] = {
     "max_seconds": 360,         # wall-clock budget for one application
     "consensus": 2,             # model votes (in different menu orders) that must agree; 1 = trust a single answer
     "allowed_domains": [],      # extra sites the agent may follow links to
+    # An Apply click that lands on another site (the employer's own application system): skills/external-ats-explorer/SKILL.md
+    "external": {
+        "settle_ms": 2500,      # let a heavy application system finish loading before the page is read
+        "extra_steps": 15,      # added to max_steps once, the first time the flow moves to another site
+        "extra_seconds": 240,   # added to max_seconds the same way
+    },
 }
 
 
@@ -132,6 +138,10 @@ class ApplyAgent:
         self._after_click: tuple[frozenset[str], set[str]] | None = None   # (question labels, errors) just before the last step click
         self.allowed: set[str] = {name for _, name in ATS_HOSTS} | {str(d).lower() for d in self.cfg["allowed_domains"]}
         self.allowed.add(site_fingerprint(session.current_url()))
+        self._home = site_fingerprint(session.current_url())
+        self._external: str = ""                           # the other site an Apply click took the flow to ("" = still on the first one)
+        self._budget_steps = int(self.cfg["max_steps"])
+        self._budget_seconds = float(self.cfg["max_seconds"])
 
     # ------------------------------------------------------------------ the loop
 
@@ -148,13 +158,14 @@ class ApplyAgent:
         started = self.clock()
         while True:
             self.step += 1
-            if self.step > int(self.cfg["max_steps"]):
-                raise AgentStop("budget", f"no way to finish within {self.cfg['max_steps']} steps")
-            if self.clock() - started - self._answering > float(self.cfg["max_seconds"]):
-                raise AgentStop("budget", f"no way to finish within {self.cfg['max_seconds']} seconds")
+            if self.step > self._budget_steps:
+                raise AgentStop("budget", f"no way to finish within {self._budget_steps} steps")
+            if self.clock() - started - self._answering > self._budget_seconds:
+                raise AgentStop("budget", f"no way to finish within {self._budget_seconds:.0f} seconds")
 
             snap = take_snapshot(self.session)
             self._fence(snap)
+            snap = self._arrived_elsewhere(snap)
             self._check_step_was_accepted(snap)
             sig = snap.signature()
             self._visits[sig] += 1
@@ -178,6 +189,25 @@ class ApplyAgent:
             else:
                 self._click(snap, sig, decision.action)
 
+    def _arrived_elsewhere(self, snap: PageSnapshot) -> PageSnapshot:
+        """The first page on another site (an employer's application system): give it time to load, read it again, and give the walk the
+        extra budget a second application system needs. Happens once per application. The procedure is skills/external-ats-explorer."""
+        fp = site_fingerprint(snap.url)
+        if self._external or fp in (self._home, "unknown") or snap.url.startswith("about:"):
+            return snap
+        self._external = fp
+        ext = {**DEFAULT_AGENT_CFG["external"], **(self.cfg.get("external") or {})}
+        self._budget_steps += int(ext["extra_steps"])
+        self._budget_seconds += float(ext["extra_seconds"])
+        self.history.append(f"arrived on {fp}, the employer's application site")
+        if hasattr(self.session, "settle"):
+            try:
+                self.session.settle(int(ext["settle_ms"]))
+            except Exception:
+                pass
+            return take_snapshot(self.session)
+        return snap
+
     # ------------------------------------------------------------------ deciding
 
     def _tried_before(self, sig: str, a: Action) -> bool:
@@ -200,7 +230,9 @@ class ApplyAgent:
             "already_applied": ("duplicate", "the site says this job was already applied to"),
             "closed": ("closed", "the posting is closed or no longer available"),
             "captcha": ("captcha", "a CAPTCHA is in the way" + (f" ({snap.captcha_detail})" if snap.captcha_detail else "")),
-            "login": ("login", "the site wants an account or sign-in"),
+            "login": ("login", f"the site wants a sign-in ({snap.url})"),
+            "account": ("account", f"the site wants a new account with a password; never created by the bot ({snap.url})"),
+            "email_code": ("email_code", f"the site sent a code to your mailbox; only you can enter it ({snap.url})"),
         }.get(snap.page_type)
         if stop:
             return Decision("stop", why=stop[1], stop_kind=stop[0])
@@ -288,6 +320,8 @@ class ApplyAgent:
         )
         system = instructions.system(_SYSTEM, "agent")
         skill = agent_skills.best("\n".join([snap.title, snap.text[:900], *(a.label for a in ordered)]))
+        if skill is None and self._external:                   # on the employer's own application system: its procedure, whatever the page says
+            skill = agent_skills.for_event("external_tab")
         if skill:                                              # load the procedure that fits this kind of page (guidance for the choice, not an action)
             system += "\n\n" + agent_skills.prompt_block(skill)
             self._skill = skill.name

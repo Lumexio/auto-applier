@@ -75,6 +75,18 @@ class LoginRequired(ATSError):
     pass
 
 
+class AccountRequired(ATSError):
+    """The application needs something only you can do: create an account with a password, or type a code sent to your mailbox.
+
+    Not an expired session (that is LoginRequired), so it does not count towards giving up on the site; the job waits for you.
+    ``kind`` is "account" or "email_code".
+    """
+
+    def __init__(self, reason: str, kind: str = "account"):
+        super().__init__(reason)
+        self.kind = kind
+
+
 class DuplicateApplication(ATSError):
     pass
 

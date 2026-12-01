@@ -1,6 +1,7 @@
 """ATS Handler registry and router."""
 
 from .base import (
+    AccountRequired,
     BaseHandler,
     BrowserSession,
     CaptchaEncountered,
@@ -30,6 +31,7 @@ from .linkedin import LinkedInHandler
 from .workday import WorkdayHandler
 
 __all__ = [
+    "AccountRequired",
     "AgentHandler",
     "BaseHandler",
     "BrowserSession",

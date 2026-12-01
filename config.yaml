@@ -45,6 +45,8 @@ llm:
 #   fit_review a DIFFERENT model's independent second opinion on a deal-breaker veto (fit.second_opinion); never the same model as `fit`
 #   agent      choose between buttons on an unfamiliar page; give a LIST of roles and each vote is cast by the next one,
 #              so the votes must agree across models, not just across menu orders (agent.consensus = number of votes)
+#   outreach   write the short note to a recruiter after an application (outreach:); checked by code afterwards either way
+# A fine-tuned (LoRA) model is just another role: see export_lora_dataset.py and examples/lora/Modelfile.example.
 # A role whose model is not installed is reported at startup and its tasks use the `llm` model instead; so does a role
 # whose model fails while running. Set each role's context_tokens to the model's num_ctx (bake it in with a Modelfile
 # `PARAMETER num_ctx`: Ollama's OpenAI endpoint cannot set it per request).
@@ -157,6 +159,11 @@ stage3:
     per_domain_per_hour: 5          # NOT a daily quota: it paces each site so your logged-in accounts are not flagged for bursts
     min_delay_seconds: 5
     max_delay_seconds: 15
+  # A site that keeps sending the browser to a sign-in page: its jobs are skipped without using up attempts. After the cycle, with this on,
+  # the sign-ins of your own Firefox are copied into the bot's browser once (python daemon.py --sync-cookies does the same by hand) and
+  # the next cycle tries the site again. The bot never types a password and never creates an account. (skills/auth-wall-recovery)
+  auth_recovery:
+    sync_cookies: false
 
 # The application agent: for any site without a dedicated handler (and for "apply on the company site" links from
 # LinkedIn / Handshake) it reads the page, fills what it can answer from facts.yaml, and clicks through the steps.
@@ -175,9 +182,18 @@ agent:
   max_seconds: 360               # wall-clock limit for walking one application
   consensus: 2                   # model votes (in different menu orders) that must agree; 1 = trust a single answer
   allowed_domains: []            # extra sites the agent may follow to (e.g. ["jobs.mycompany-careers.com"]); ATS platforms are always allowed
+  # An Apply click that lands on the employer's own application system (Ashby, iCIMS, Workday, a careers site): the page gets time to load,
+  # cookie banners are declined, and the walk gets extra budget once. A sign-in page, a CAPTCHA, a password to create or a code sent to
+  # your mailbox stops it with the page's address. (skills/external-ats-explorer)
+  external:
+    settle_ms: 2500
+    extra_steps: 15
+    extra_seconds: 240
   probation:
     enabled: true
     clean_runs_to_trust: 3       # 0 = only your approval (or a confirmed submission) can trust a site
+    demote_after_failures: 3     # a trusted site whose applications fail this many times in a row goes back on probation (0 = never);
+                                 # your own approval (python sites.py approve) is never taken back
 
 # Answering the questions on application forms. The bot answers only from facts.yaml (+ contact details in
 # profile.json) and your saved answers (python answers.py set ...); what it cannot answer parks the job.
@@ -192,6 +208,8 @@ answers:
   query_rewrites: 1              # nothing found (or the model found nothing in what it saw): it may write a better search query this many times (0-2)
   evidence_passages: 6           # how many lines of your sources one question may be shown
   require_independent_verifier: false   # true: only trust a draft that a DIFFERENT model than its author confirmed (models.tasks.verify)
+  fill_short_open_ended_words: 0 # >0: a short open-ended answer (a one-line field, or a box that allows at most this many words) whose draft
+                                 # passed every check is filled in even with open_ended "propose"; longer essays still wait for you
 
 # Judge each posting against you with the local model, on the real posting text, right before filling anything in.
 fit:
@@ -219,9 +237,17 @@ reverify:
 # Messages to the recruiter of a posting you applied to (LinkedIn). OFF by default. When on, a short note is DRAFTED after each submitted
 # application and put on a list; nothing is sent until you approve it (python outreach_queue.py list, or "Needs you" in the web interface).
 # The daemon then sends only the approved ones, in your wording, after its cycle and within max_per_day.
+# The note is written from the 1-3 lines of your resumes most about the posting (the `## outreach` section of me/agent-instructions.md and
+# skills/recruiter-outreach-discovery steer its style). Code refuses a draft that is too long, reads like a form letter, or holds a link, number
+# or name your resumes and the posting do not; a plain note from the same line is used instead. Each note's sources: applications/<job>/outreach_note.json
 outreach:
   enabled: false
   approval: true         # false = send without asking (not recommended: it is your LinkedIn account writing to people)
   max_per_day: 5         # messages sent per day (drafts waiting for you do not count)
   max_waiting: 20        # no new draft is written while this many wait for you
-  template: "Hi {recruiter_name}, I applied for the {job_title} role at {company}. With my background in {skill}, I'd love to connect. Best, {candidate_name}."
+  on_unconfirmed: true   # also after a second look (reverify) proves an "unconfirmed" LinkedIn / Handshake application went through
+  search_company: true   # no recruiter on the posting: look for one in LinkedIn's people search for the company
+  connect_max_chars: 280 # a note on a connection request (LinkedIn takes at most 300)
+  message_max_chars: 400 # a direct message, when the recruiter's card offers one and outreach sends at once (approval: false)
+  # The plain note used when no model draft passes. Fields: {recruiter_name} {job_title} {company} {candidate_name} {hook} (your best-matching line)
+  template: "Hi {recruiter_name}, just applied for the {job_title} role at {company}. {hook} Happy to share more if it's useful. {candidate_name}"

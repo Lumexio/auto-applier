@@ -293,8 +293,25 @@ _ALREADY = re.compile(r"(you('ve| have) )?already (applied|submitted)|duplicate 
 _LOGIN_TEXT = re.compile(r"(sign|log) in to (continue|apply|your account)|create an account to apply|please (sign|log) in|sign in or create", re.IGNORECASE)
 
 
+# Walls that only you can pass: a code sent to your mailbox, or a new account with a password. Never filled in, never guessed.
+_EMAIL_CODE = re.compile(
+    r"(enter|type|input) the (\d+[- ]digit )?(verification |security |one[- ]time )?code (we|that we) (sent|emailed)|"
+    r"we('ve| have) (sent|emailed) (you )?a (\d+[- ]digit )?(verification |security |one[- ]time )?code|verify your email( address)? to continue|"
+    r"check your (email|inbox) for (a|the|your) (verification )?code",
+    re.IGNORECASE,
+)
+_NEW_PASSWORD = re.compile(
+    r"create (a|your) password|choose a password|confirm (your )?password|re-?enter (your )?password|password must (be|contain|have)", re.IGNORECASE)
+_NEW_ACCOUNT = re.compile(r"create (an|your) account|sign up to (apply|continue)|register to apply", re.IGNORECASE)
+_SIGN_IN = re.compile(r"\b(sign|log) ?in\b", re.IGNORECASE)        # a sign-in page offers "create an account" too: that one is a login wall
+
+
 def classify_page(snap: PageSnapshot) -> str:
-    """confirmed | already_applied | closed | captcha | login | form | job_page | unknown  (first match wins)."""
+    """confirmed | already_applied | closed | captcha | email_code | account | login | form | job_page | unknown  (first match wins).
+
+    ``email_code`` and ``account`` are walls (a code from your mailbox, a new account to create). They are told apart from a sign-in page so
+    the job is parked with the exact reason instead of being counted as an expired session.
+    """
     text = snap.text
     if snap.captcha:
         return "captcha"
@@ -305,6 +322,10 @@ def classify_page(snap: PageSnapshot) -> str:
         return "already_applied"
     if _CLOSED.search(text) or re.search(r"\b404\b|not found", snap.title, re.IGNORECASE):
         return "closed"
+    if _EMAIL_CODE.search(text) and len(snap.questions) <= 3:
+        return "email_code"
+    if (snap.password and _NEW_PASSWORD.search(text)) or (_NEW_ACCOUNT.search(text) and not _SIGN_IN.search(text) and len(snap.questions) <= 4):
+        return "account"
     if snap.password or (_LOGIN_TEXT.search(text) and len(snap.questions) <= 2):
         return "login"
     if has_form:

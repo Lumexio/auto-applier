@@ -63,11 +63,16 @@ The step-by-step guide with every option is **[SETUP.md](SETUP.md)**; this page 
 - Handles multi-step wizards, new tabs, iframes, shadow DOM, cookie banners and upload buttons that open a file picker.
 - Recognises a closed posting, a job already applied to, a sign-in wall (and says when LinkedIn signed you out), and a CAPTCHA on
   screen; it stops instead of guessing.
-- Skills: short procedures the agent loads for page types it does not recognise; you can add your own.
+- On the employer's own application system it waits for the page, declines cookie banners and gets extra steps; an account to create
+  or a code sent to your mailbox parks the job with the page's address instead of being mistaken for an expired session.
+- Skills: short procedures the agent loads for page types it does not recognise, or on events (arriving on another site, a sign-in
+  wall, an application that went through); you can add your own.
 - Keeps a screenshot per step and a failure picture for anything that went wrong.
 
 **Staying safe**
-- Probation: each kind of site is filled in and reviewed, not submitted, until you approve it or it proves itself.
+- Probation: each kind of site is filled in and reviewed, not submitted, until you approve it or it proves itself; trust it earned is
+  taken back after repeated failures there (your approval never is).
+- Signed out of a site: its jobs wait without using up attempts, and (if you allow it) your Firefox sign-ins are copied in once.
 - Dry run wins over every other setting; a new profile starts in dry run.
 - Never applies twice; "submitted" needs evidence on the page, and a click that was not confirmed is never retried.
 - Looks again later at LinkedIn and Handshake applications that were never confirmed.
@@ -78,7 +83,9 @@ The step-by-step guide with every option is **[SETUP.md](SETUP.md)**; this page 
 - A terminal dashboard, a one-screen pending list, and a desk that opens them with the daemon log at every Windows login.
 - Warnings when a model has been stopped or the config was edited after the daemon loaded it.
 - Command-line tools for answers, sites, fit vetoes and your resumes; a local REST API; an optional Langflow pipeline.
-- Optional recruiter notes on LinkedIn, **off** by default and never sent without your approval.
+- Optional recruiter notes on LinkedIn, **off** by default: written from the resume line that best matches the posting and checked in
+  code; queued for your approval, or sent at once within a daily limit if you choose.
+- `export_lora_dataset.py` exports what worked as training data for LoRA adapters (training happens elsewhere; templates in `examples/lora/`).
 - Several local models can share the work (fit, questions, essays, verification, button choices), with fallbacks.
 
 ## What the MVP includes
@@ -100,7 +107,7 @@ explains each part. This section lists the properties it keeps and what is left 
 | **Unattended** | Single-instance lock, graceful shutdown, interrupted work parked for review, an Ollama wait at login, circuit breaker for failing models, and a status file the dashboards read to tell you when it needs a restart. |
 | **Modest hardware** | Works with one 7B model on 8 GB of VRAM (about 3 seconds per short call) or on a CPU, inside Ollama's default 2048-token window. |
 | **Yours to configure** | Defaults in `config.yaml`, your own changes in `config.local.yaml`; per-site, per-model, per-filter switches; MIT licensed. |
-| **Tested** | 580 tests, including real browsers driven against a fake application server. They need neither Ollama nor an internet connection. |
+| **Tested** | 617 tests, including real browsers driven against a fake application server. They need neither Ollama nor an internet connection. |
 | **Platform** | Windows 11 and Python 3.14. The Python core is portable; the launcher, desk and login entry are Windows-only. |
 
 ### Not in the MVP yet
@@ -529,14 +536,18 @@ They need neither Ollama nor an internet connection; tests that need a Playwrigh
 - **Audit trail**: SQLite database of runs, attempts and events, plus a per-job folder of screenshots and answers.
 
 ### Recruiter messages (optional, asks you first)
-- Off by default. With `outreach.enabled: true`, each submitted LinkedIn application leads to a short note, drafted from your profile, to the
-  recruiter shown on the posting. The note is **not sent**: it goes on a list (`python outreach_queue.py list`, or "Needs you" in the web
+- Off by default. With `outreach.enabled: true`, each submitted LinkedIn application (and each "unconfirmed" one a second look later
+  proves) leads to a short, relaxed note to the recruiter or hiring manager shown on the posting. It is written around the 1-3 lines of your
+  resumes most about the posting; code refuses a draft that is too long for its channel, reads like a form letter, or holds a link, number or
+  name your resumes and the posting do not, and uses a plain note from the same line instead. `applications/<job>/outreach_note.json` names
+  the lines. The note is **not sent**: it goes on a list (`python outreach_queue.py list`, or "Needs you" in the web
   interface, where the text can be edited).
 - `approve <id>` (or *Send this*) approves exactly that wording; the daemon sends it after its next cycle in the bot's own browser, up to
   `outreach.max_per_day`. `reject <id>` (or *Don't send*) turns it down, which also takes back an approval that has not been sent yet.
 - A recruiter is asked about once, nobody you already wrote to is drafted, a draft longer than LinkedIn's 300 characters or without a
   LinkedIn profile link is never sent, and a sign-in page or LinkedIn's invitation limit stops the sending until the next cycle.
-  `outreach.approval: false` restores sending without asking; it is not recommended.
+  `outreach.approval: false` sends each checked note at once (a direct message may then use up to 400 characters, a connection
+  note never more than 300), still within `outreach.max_per_day`. It is your LinkedIn account writing to people: turn it on knowingly.
 
 ### Interfaces
 - **Terminal dashboard** (`tui.bat`): at-a-glance numbers (submitted today and the daily cap, if you set one, outcomes, the

@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable
 
+import agent_skills
 import instructions
 
 
@@ -383,6 +384,9 @@ def draft_note(
         user = (f"RECIPIENT FIRST NAME: {first}\nCANDIDATE FIRST NAME: {me}\nJOB: {title} at {company}\n"
                 f"POSTING (excerpt):\n{str(job.get('description') or '')[:700]}\n\nEVIDENCE (the candidate's own resume lines):\n{listed}")
         system = instructions.system(_NOTE_SYSTEM.replace("LIMIT", str(limit)), "outreach")
+        skill = agent_skills.for_event("after_submit")          # skills/recruiter-outreach-discovery (or yours in me/skills/), loaded only here
+        if skill:
+            system += "\n\n" + agent_skills.guidance_block(skill)
         try:
             reply = (chat or chat_json)(for_task(build_llm_cfg(cfg), "outreach"), system, user, max_tokens=180, temperature=0.4)
             text = " ".join(str(reply.get("note") or "").split()).strip("\"'")
