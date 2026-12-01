@@ -1,0 +1,16 @@
+# Starting settings for training a LoRA on .scratch/lora/*.jsonl (chat format). Trainer-neutral: map the keys to your tool
+# (PEFT, Axolotl, Unsloth, LLaMA-Factory). The bot does NOT train; train where a recent GPU is available.
+base_model: Qwen/Qwen2.5-7B-Instruct     # the same base the served model uses (qwen2.5:7b in Ollama)
+datasets:
+  - path: .scratch/lora/outreach_voice.jsonl     # or ats_navigator.jsonl: one adapter per task
+    type: chat
+lora:
+  r: 16
+  alpha: 32
+  dropout: 0.05
+  target_modules: [q_proj, v_proj]
+training:
+  epochs: 3
+  learning_rate: 2.0e-4
+  max_seq_len: 2048
+  val_fraction: 0.1        # hold some examples back; with fewer than ~200 examples expect it to memorise rather than learn

@@ -1,0 +1,24 @@
+# Serving a LoRA you trained on the exports of export_lora_dataset.py (copy this file next to the model file, rename it Modelfile).
+#
+# Route 1 (documented by Ollama): merge the adapter into the base weights with your trainer, convert the merged model to GGUF, then:
+FROM ./qwen2.5-7b-outreach-merged.Q4_K_M.gguf
+#
+# Route 2 (not in Ollama's current Modelfile docs; check that `ollama create` accepts it for your version): keep the base model and add
+# the adapter on top. It must have been trained on exactly this base model.
+#   FROM qwen2.5:7b
+#   ADAPTER ./outreach-voice-lora.gguf
+#
+# The bot's prompts assume this window; the OpenAI-compatible endpoint cannot set it per request.
+PARAMETER num_ctx 4096
+PARAMETER temperature 0.3
+#
+# Then:   ollama create qwen2.5-7b-outreach -f Modelfile
+# and in config.local.yaml:
+#   models:
+#     roles:
+#       voice: {model: "qwen2.5-7b-outreach", context_tokens: 4096}
+#       navigator: {model: "qwen2.5-7b-navigator", context_tokens: 4096}
+#     tasks:
+#       outreach: voice
+#       agent: [navigator, pilot]      # keep a second, different model voting: agreement across models is the safety check
+# A role whose model is not installed (or fails) falls back to the plain `llm` model (qwen2.5:7b), so nothing breaks before it exists.
