@@ -327,6 +327,8 @@ def build_snapshot(raw_frames: list[dict[str, Any]], questions: list[Question]) 
         snap.captcha = snap.captcha or bool(fr.get("captcha"))
         snap.captcha_detail = snap.captcha_detail or str(fr.get("captcha_detail") or "")
         for e in fr.get("errors", []):
+            if str(e).strip().rstrip('.').casefold() == 'job moved to in progress under clicked apply':
+                continue  # LinkedIn tracking notification, not a validation error.
             if e not in snap.errors:
                 snap.errors.append(e)
         snap.actions += [Action(frame=index, **{k: v for k, v in a.items() if k in Action.__dataclass_fields__}) for a in fr.get("actions", [])]

@@ -52,7 +52,7 @@
   button.btn.danger:hover { border-color: var(--bad); color: var(--bad); }
   button.btn:disabled { opacity: .55; cursor: wait; }
   button.link { border: 0; background: none; color: var(--accent); font: inherit; padding: 0; cursor: pointer; text-decoration: underline; }
-  textarea, input[type=text], input[type=search] { width: 100%; font: inherit; color: var(--ink); background: var(--bg); border: 1px solid var(--line); border-radius: 7px; padding: 8px 10px; }
+  textarea, input[type=text], input[type=search], input[type=email], input[type=tel], input[type=number], input[type=url], select { width: 100%; font: inherit; color: var(--ink); background: var(--bg); border: 1px solid var(--line); border-radius: 7px; padding: 8px 10px; }
   textarea { min-height: 84px; resize: vertical; }
   textarea:focus, input:focus, button:focus-visible, summary:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
   details { margin: 6px 0; }
@@ -92,6 +92,7 @@
     <h1>Auto-Applier Desk</h1>
     <div class="status" id="status" aria-live="polite"></div>
   </div>
+  <div class="alerts" id="worker-controls" aria-live="polite"></div>
   <div class="alerts" id="alerts"></div>
   <nav id="tabs" role="tablist"></nav>
 </header>
@@ -103,7 +104,8 @@
 "use strict";
 const TOKEN = "__TOKEN__";
 const TABS = [
-  ["needs", "Needs you"], ["unconfirmed", "Not confirmed"], ["failed", "Failed"], ["answers", "Saved answers"], ["sites", "Sites"], ["activity", "Activity"],
+  ["setup", "Profile & setup"],
+  ["needs", "Needs review"], ["applied", "Applied"], ["not_applied", "Not applied"], ["activity", "Activity"], ["answers", "Saved answers"], ["sites", "Sites"],
 ];
 const state = { tab: "needs", inbox: null, overview: null, answers: null, sites: null, drafts: {}, picked: {}, filter: "", offline: "" };
 const last = {};                                  // the JSON text each tab was last drawn from, to redraw only when something changed
@@ -197,6 +199,17 @@ function drawStatus() {
   if (o.mode) bar.append(h("span", {}, "mode ", h("b", {}, o.mode)));
   if (o.now && o.now.live) bar.append(h("span", {}, "applying: ", h("b", {}, o.now.title), " @ " + o.now.company));
   else if (d.activity) bar.append(h("span", { title: d.activity }, d.activity.length > 70 ? d.activity.slice(0, 69) + "…" : d.activity));
+  const active = d.state === "running" || d.state === "stalled";
+  const run = btn("Run now", (b) => act({ action: "worker", command: "run_now" }, b), "primary");
+  const start = btn("Start automatic applications", (b) => act({ action: "worker", command: "start" }, b));
+  const stop = btn("Stop automatic applications", (b) => act({ action: "worker", command: "stop" }, b), "danger");
+  run.disabled = !!(d.stopping || d.cycle_running || d.run_requested);
+  start.disabled = active || d.stopping;
+  stop.disabled = !active || d.stopping;
+  let timing = d.stopping ? "Stopping after the current step…" : d.run_requested ? "Run requested…" : d.cycle_running ? "Searching and processing jobs now." :
+    active && d.next_cycle ? `Next search: ${new Date(d.next_cycle).toLocaleTimeString([], {hour: "numeric", minute: "2-digit"})}.` : active ? "Worker is starting…" : "Stopped. Run now starts the worker and searches immediately.";
+  q("#worker-controls").replaceChildren(h("div", { class: "actions" }, run, start, stop),
+    h("p", { class: "hint" }, timing + (o.mode === "autonomous" ? " Eligible applications will be submitted automatically." : " Current mode: " + (o.mode || "dry run") + ".")));
 }
 function drawAlerts() {
   const list = (!state.offline && state.overview && state.overview.alerts) || [], key = JSON.stringify(list);
@@ -206,7 +219,7 @@ function drawAlerts() {
 }
 function drawTabs() {
   const nav = q("#tabs"), c = (state.inbox || {}).counts || {};
-  const badge = { needs: c.needs_you, unconfirmed: c.unconfirmed, failed: c.failed };
+  const badge = { needs: c.needs_you, applied: c.submitted, not_applied: (c.failed || 0) + (c.skipped || 0) };
   nav.replaceChildren(...TABS.map(([id, label]) => {
     const b = h("button", { role: "tab", "aria-selected": String(state.tab === id), type: "button" }, label);
     if (badge[id]) b.append(h("span", { class: "count" + (id === "needs" ? " hot" : "") }, badge[id]));
@@ -222,7 +235,19 @@ function needsTab() {
   const out = [];
   if (!ib.db) return [h("div", { class: "empty" }, "No database yet. Start the daemon once and come back.")];
   const total = ib.counts.needs_you;
-  if (!total) out.push(h("div", { class: "empty" }, h("div", { class: "title" }, "Nothing is waiting for you."), "New questions and decisions appear here as the daemon meets them."));
+  if (!total && !(ib.drafts || []).length) out.push(h("div", { class: "empty" }, h("div", { class: "title" }, "Nothing is waiting for you."), "New questions and decisions appear here as the daemon meets them."));
+
+  if ((ib.drafts || []).length) {
+    out.push(h("h2", {}, `Test drafts (${ib.drafts.length})`),
+      h("p", { class: "hint" }, "Prepared during a test run. Nothing has been submitted. Review the saved preview and application details here."));
+    ib.drafts.forEach((d) => out.push(h("div", { class: "card" },
+      h("div", { class: "row" }, h("div", { class: "grow" }, who(d)), h("span", { class: "chip" }, "Not submitted")),
+      h("div", { class: "actions" },
+        link(d.url, "Open job posting ↗"),
+        d.snapshot ? link(fileUrl(d.job_id, "form_snapshot.png"), "Review screenshot ↗") : null,
+        d.review ? link(fileUrl(d.job_id, "review.txt"), "Application details ↗") : null,
+        detailsBtn(d.job_id)))));
+  }
 
   if (ib.outreach.length) {
     out.push(h("h2", {}, `Messages to recruiters (${ib.outreach.length})`),
@@ -231,7 +256,7 @@ function needsTab() {
     ib.outreach.forEach((m) => out.push(outreachCard(m)));
   }
   if (ib.questions.length) {
-    out.push(h("h2", {}, `Questions the forms asked (${ib.questions.length})`),
+    out.push(h("h2", {}, `Answers needed (${ib.questions.length})`),
       h("p", { class: "hint" }, "The bot never guesses. Answer once and it is used for every future form that asks the same thing; the jobs waiting on it are tried again."));
     ib.questions.forEach((x) => out.push(questionCard(x)));
   }
@@ -247,24 +272,23 @@ function needsTab() {
     ib.probation.forEach((p) => out.push(probationCard(p)));
   }
   if (ib.apply_by_hand.length) {
-    out.push(h("h2", {}, `Apply yourself (${ib.apply_by_hand.length})`),
+    out.push(h("h2", {}, `Finish on the employer site (${ib.apply_by_hand.length})`),
       h("p", { class: "hint" }, "The posting sends you to the company's own site, which the bot does not fill in."));
     ib.apply_by_hand.forEach((p) => out.push(jobCard(p, [["I applied", "applied", "primary"], ["Skip it", "skip", ""]])));
   }
   if (ib.verify.length) {
-    out.push(h("h2", {}, `Check by hand (${ib.verify.length})`),
+    out.push(h("h2", {}, `Check interrupted applications (${ib.verify.length})`),
       h("p", { class: "hint" }, "A run was cut off while it was applying. Look at your applications (or your email) and say whether it went through."));
     ib.verify.forEach((p) => out.push(jobCard(p, [["It went through", "applied", "primary"], ["It did not: try again", "retry", ""], ["Skip it", "skip", ""]], true)));
   }
   if (ib.other.length) {
-    out.push(h("h2", {}, `Other parked jobs (${ib.other.length})`));
+    out.push(h("h2", {}, `Other decisions (${ib.other.length})`));
     ib.other.forEach((p) => out.push(jobCard(p, [["Try again", "retry", ""], ["I applied", "applied", ""], ["Skip it", "skip", ""]])));
   }
-  const rest = ib.fit.filter((f) => f.where !== "disputed");
-  if (rest.length) {
-    out.push(h("h2", {}, `Skipped as not a fit (${rest.length})`),
-      h("p", { class: "hint" }, "Decided by the models. Overrule any of them here."));
-    out.push(h("details", {}, h("summary", {}, "Show them"), rest.map(fitCard)));
+  if (ib.unconfirmed.length) {
+    out.push(h("h2", {}, `Check submission (${ib.unconfirmed.length})`),
+      h("p", { class: "hint" }, "Submit was clicked, but receipt was not confirmed. Check the employer’s site or your email before choosing a result."));
+    ib.unconfirmed.forEach((p) => out.push(jobCard({ ...p, status: "unconfirmed" }, [["Confirmed applied", "applied", "primary"], ["Not sent — try again", "retry", ""], ["Skip this job", "skip", ""]], true)));
   }
   return out;
 }
@@ -401,27 +425,33 @@ function jobCard(p, choices, careful) {
     h("div", { class: "actions" }, buttons, detailsBtn(p.job_id)));
 }
 
-// ---------------------------------------------------------------- lists: not confirmed / failed
-function listTab(kind) {
-  const rows = state.inbox[kind] || [];
-  const choices = kind === "unconfirmed"
-    ? [["It went through", "applied", "primary"], ["It did not: try again", "retry", ""], ["Skip it", "skip", ""]]
-    : [["Try again", "retry", "primary"], ["Skip it", "skip", ""], ["I applied", "applied", ""]];
-  const box = h("input", { type: "search", placeholder: "Filter by company, title or reason", "aria-label": "Filter", value: state.filter });
+// ---------------------------------------------------------------- applied / not applied
+function applicationsTab(kind) {
+  const ib = state.inbox, applied = kind === "applied";
+  const skipped = [...(ib.skipped || [])];
+  const fitSkips = (ib.fit || []).filter(f => f.where !== "disputed");
+  fitSkips.forEach(f => { if (!skipped.some(r => r.job_id === f.job_id)) skipped.push({ ...f, status: "skipped", detail: f.summary }); });
+  const groups = applied ? [["Applied", ib.submitted || []]] : [["Failed attempts", ib.failed || []], ["Skipped jobs", skipped]];
+  const box = h("input", { type: "search", placeholder: "Search by company, job title, or reason", "aria-label": "Filter applications", value: state.filter });
   const list = h("div", {});
-  const draw1 = () => {
-    const f = box.value.toLowerCase();
+  const render = () => {
     state.filter = box.value;
-    const shown = rows.filter((r) => !f || (r.title + " " + r.company + " " + r.detail + " " + r.site).toLowerCase().includes(f)).slice(0, 80);
-    list.replaceChildren(...(shown.length ? shown.map((r) => jobCard({ ...r, status: kind }, choices, kind === "unconfirmed")) : [h("div", { class: "empty" }, "Nothing here.")]));
-    if (rows.length > shown.length && !f) list.append(h("p", { class: "muted small" }, `Showing the newest ${shown.length} of ${rows.length}. Filter to find the rest.`));
+    const filter = box.value.toLowerCase();
+    list.replaceChildren();
+    for (const [label, rows] of groups) {
+      const shown = rows.filter(r => !filter || `${r.title} ${r.company} ${r.detail}`.toLowerCase().includes(filter));
+      list.append(h("h2", {}, `${label} (${shown.length})`));
+      if (!shown.length) list.append(h("div", { class: "empty" }, filter ? "No matches." : "No jobs in this group."));
+      shown.slice(0, 100).forEach(r => {
+        const fit = !applied && r.status === "skipped" ? fitSkips.find(f => f.job_id === r.job_id) : null;
+        list.append(fit ? fitCard(fit) : jobCard(r, applied ? [] : [["Try again", "retry", "primary"], ["Skip this job", "skip", ""], ["I applied myself", "applied", ""]]));
+      });
+      if (shown.length > 100) list.append(h("p", { class: "hint" }, "Showing the newest 100. Search to narrow the list."));
+    }
   };
-  box.addEventListener("input", draw1);
-  draw1();
-  const intro = kind === "unconfirmed"
-    ? "The bot clicked Submit but never saw a confirmation. It does not retry these on its own (that could apply twice). Check the company's page or your email, then say what happened."
-    : "The bot could not finish these. It retries a few times by itself; use these buttons to retry now, or to give up on one.";
-  return [h("h2", {}, kind === "unconfirmed" ? `Sent, but not confirmed (${rows.length})` : `Failed (${rows.length})`), h("p", { class: "hint" }, intro), box, list];
+  box.addEventListener("input", render); render();
+  return [h("h2", {}, applied ? "Applied applications" : "Not applied"),
+    h("p", { class: "hint" }, applied ? "Confirmed submissions and applications you marked as applied. These jobs will not be sent again." : "Failed attempts and skipped jobs, grouped separately. Applications needing a decision are in Needs review."), box, list];
 }
 
 // ---------------------------------------------------------------- tab: saved answers
@@ -475,18 +505,24 @@ function sitesTab() {
 
 // ---------------------------------------------------------------- tab: activity
 function activityTab() {
-  const o = state.overview || {};
-  const recent = o.recent || [];
-  const tone = { submitted: "good", unconfirmed: "warn", needs_review: "warn", failed: "bad", skipped: "", in_progress: "good" };
-  return [
-    h("h2", {}, "Latest outcomes"),
-    h("div", { class: "card" }, recent.length ? recent.map((a) => h("div", { class: "row", style: "padding:4px 0" },
-      h("span", { class: "chip " + (tone[a.status] || "") }, a.status.replace("_", " ")),
-      h("div", { class: "grow" }, who(a), a.detail ? h("div", { class: "muted small" }, a.detail) : null),
-      h("span", { class: "muted small" }, ago(a.when)), detailsBtn(a.job_id))) : h("div", { class: "empty" }, "Nothing yet.")),
-    h("h2", {}, "Daemon log"),
-    h("pre", {}, (o.log || []).join("\n") || "No log yet."),
+  const o = state.overview || {}, rows = o.outcomes || o.recent || [];
+  const groups = [
+    ["Needs review", "warn", rows.filter(r => ["needs_review", "unconfirmed"].includes(r.status))],
+    ["Applied", "good", rows.filter(r => r.status === "submitted")],
+    ["Failed attempts", "bad", rows.filter(r => r.status === "failed")],
+    ["Skipped", "", rows.filter(r => ["skipped", "duplicate"].includes(r.status))],
+    ["Queued or running", "", rows.filter(r => ["pending", "in_progress"].includes(r.status))],
   ];
+  const out = [h("h2", {}, "Activity by outcome"), h("p", { class: "hint" }, "The latest status of each shortlisted job, grouped by result. Open Details for its history.")];
+  for (const [title, tone, jobs] of groups) {
+    out.push(h("details", { open: jobs.length > 0 }, h("summary", { class: "title" }, `${title} (${jobs.length})`),
+      h("div", { class: "card", style: "margin-top:10px" }, jobs.length ? jobs.map(a => h("div", { class: "row", style: "padding:8px 0" },
+        h("span", { class: "chip " + tone }, a.status === "unconfirmed" ? "Check submission" : a.status === "pending" ? "Queued" : a.status === "in_progress" ? "Running" : title),
+        h("div", { class: "grow" }, who(a), a.detail ? h("div", { class: "muted small" }, a.detail) : null),
+        h("span", { class: "muted small" }, ago(a.when)), detailsBtn(a.job_id))) : h("p", { class: "hint" }, "No jobs in this group."))));
+  }
+  out.push(h("details", {}, h("summary", {}, "Technical log"), h("pre", {}, (o.log || []).join("\n") || "No log yet.")));
+  return out;
 }
 
 // ---------------------------------------------------------------- job details
@@ -538,25 +574,103 @@ async function openJob(jobId) {
 q("#dlg").addEventListener("click", (e) => { if (e.target === q("#dlg")) q("#dlg").close(); });
 
 // ---------------------------------------------------------------- drawing and refreshing
+function setupTab() {
+  const s = state.setup;
+  if (!s) return [h('p', {}, 'Loading your profile…')];
+  const p = s.profile || {};
+  if (!state.setupDraft) state.setupDraft = { ...p, remote_ok: p.remote_ok === true, mode: p.mode || "dry_run", currency: p.currency || "USD", max_applications_per_day: p.max_applications_per_day || 5, city: s.city, region: s.region, country: s.country,
+    citizenship: s.citizenship, requires_sponsorship: s.requires_sponsorship,
+    work_authorization: (p.work_authorization || []).join(', '), target_titles: (p.target_titles || []).join(', ') };
+  const d = state.setupDraft;
+  const field = (label, key, type = 'text', attrs = {}) => {
+    const input = h('input', { type, 'aria-label': label, ...attrs });
+    input.value = d[key] ?? '';
+    input.addEventListener('input', () => { d[key] = type === 'number' ? Number(input.value) : input.value; });
+    return h('label', { style: 'display:grid;gap:6px' }, h('span', { class: 'small' }, label), input);
+  };
+  const select = (label, key, options) => {
+    const input = h('select', { 'aria-label': label }, options.map(([value, title]) => h('option', { value }, title)));
+    input.value = d[key] === null ? 'unknown' : String(d[key] ?? '');
+    input.addEventListener('change', () => { d[key] = key === 'requires_sponsorship' ? (input.value === 'unknown' ? null : input.value === 'true') : input.value; });
+    return h('label', { style: 'display:grid;gap:6px' }, h('span', { class: 'small' }, label), input);
+  };
+  const remote = h('input', { type: 'checkbox', 'aria-label': 'Open to remote work' });
+  remote.checked = d.remote_ok === true;
+  remote.addEventListener('change', () => { d.remote_ok = remote.checked; });
+  const grid = (...fields) => h('div', { style: 'display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:16px;margin:16px 0' }, fields);
+  const file = h('input', { type: 'file', accept: '.pdf,application/pdf', 'aria-label': 'Choose résumé PDF' });
+  const upload = btn('Upload résumé', async (b) => {
+    const pdf = file.files[0];
+    if (!pdf || pdf.size > 2 * 1024 * 1024) return toast('Choose a PDF smaller than 2 MB.', true);
+    b.disabled = true;
+    try {
+      const r = await fetch('/api/resume?t=' + encodeURIComponent(TOKEN), { method: 'POST',
+        headers: { 'X-Desk-Token': TOKEN, 'Content-Type': 'application/pdf', 'X-File-Name': encodeURIComponent(pdf.name) }, body: pdf });
+      const body = await r.json();
+      if (!r.ok) throw new Error(body.error || 'Upload failed.');
+      toast(body.message); await refresh(true);
+    } catch (e) { toast(e.message, true); }
+    finally { b.disabled = false; }
+  });
+  const session = s.login || {};
+  const busy = ['starting', 'open'].includes(session.state);
+  const cards = s.platforms.map((platform) => {
+    const url = h('input', { type: 'url', placeholder: 'company.wd1.myworkdayjobs.com/…', 'aria-label': 'Employer Workday careers URL' });
+    const connect = btn('Connect ' + platform.name, (b) => act({ action: 'login', platform: platform.id, url: platform.id === 'workday' ? url.value : '' }, b));
+    connect.disabled = busy;
+    return h('div', { class: 'card' }, h('div', { class: 'title' }, platform.name),
+      h('p', { class: 'hint' }, platform.note), platform.id === 'workday' ? url : null,
+      h('div', { class: 'actions' }, connect),
+      session.platform === platform.id ? h('p', { class: 'small' }, session.message || '') : null);
+  });
+  return [h('h2', {}, 'Profile & setup'),
+    h('p', { class: 'hint' }, 'Your profile is stored on this computer and used to fill applications. Saved changes apply to the next run.'),
+    h('div', { class: 'card' }, h('h2', {}, 'Your résumé'), h('p', {}, s.resume.uploaded ? 'Selected: ' + s.resume.name : 'Upload a résumé to get started.'),
+      h('p', { class: 'hint' }, 'PDF, under 2 MB. Uploading selects the file for future applications; it does not replace your saved contact details.'), file, h('div', { class: 'actions' }, upload)),
+    h('div', { class: 'card' }, h('h2', {}, 'Personal information'),
+      grid(field('Full name', 'name'), field('First name', 'first_name'), field('Last name', 'last_name'), field('Email', 'email', 'email'), field('Phone', 'phone', 'tel')),
+      h('h2', {}, 'Jobs you want'), field('Target job titles, separated by commas', 'target_titles'),
+      grid(field('City for local jobs', 'city'), field('State or region', 'region'), field('Country code', 'country', 'text', { placeholder: 'US', maxlength: 2 }),
+        field('Minimum annual salary', 'min_salary', 'number', { min: 1 }), select('Salary currency', 'currency', ['USD', 'CAD', 'EUR', 'GBP', 'MXN'].map(x => [x, x]))),
+      h('label', { class: 'row' }, remote, 'Open to remote work'),
+      h('h2', {}, 'Work authorization'),
+      grid(field('Countries where you can work', 'work_authorization', 'text', { placeholder: 'US, CA' }),
+        field('Citizenship country code (optional)', 'citizenship', 'text', { maxlength: 2 }),
+        select('Do you need visa sponsorship?', 'requires_sponsorship', [['unknown', 'Not stated'], ['false', 'No'], ['true', 'Yes']])),
+      h('h2', {}, 'Application preferences'),
+      grid(select('Application mode', 'mode', [['dry_run', 'Prepare only — do not submit'], ['autonomous', 'Submit eligible applications automatically']]),
+        field('Maximum applications per day', 'max_applications_per_day', 'number', { min: 1, max: 100 })),
+      h('div', { class: 'actions' }, btn('Save profile & preferences', async (b) => {
+        const result = await act({ ...d, action: 'save_settings' }, b);
+        if (result) { state.setupDraft = null; await refresh(true); }
+      }, 'primary'))),
+    h('h2', {}, 'Job-site logins'),
+    h('p', { class: 'hint' }, 'Connect opens a separate browser. Sign in there, then click Save and close below. Applications pause while you sign in and resume afterward if they were running. A saved session may still need a new login when a site expires it.'),
+    busy ? h('div', { class: 'card' }, h('p', {}, session.message || 'Sign-in is opening…'),
+      btn('Save and close sign-in', (b) => act({ action: 'login', command: 'close' }, b), 'primary')) : null,
+    ...cards];
+}
+
 function draw(force) {
   drawStatus();
   drawAlerts();
   drawTabs();
   const main = q("#main");
   if (!state.inbox) { if (!state.offline) main.replaceChildren(h("div", { class: "empty" }, "Loading…")); return; }
-  const key = state.tab + JSON.stringify([state.inbox, state.tab === "answers" ? state.answers : null, state.tab === "sites" ? state.sites : null, state.tab === "activity" ? state.overview : null]);
+  const key = state.tab + JSON.stringify([state.inbox, state.tab === "setup" ? state.setup : null, state.tab === "answers" ? state.answers : null, state.tab === "sites" ? state.sites : null, state.tab === "activity" ? state.overview : null]);
   if (!force && last.main === key) return;
   const el = document.activeElement;
-  if (!force && el && main.contains(el) && /^(TEXTAREA|INPUT)$/.test(el.tagName)) return;      // never redraw under the cursor
+  if (!force && el && main.contains(el) && /^(TEXTAREA|INPUT|SELECT)$/.test(el.tagName)) return;      // never redraw under the cursor
   last.main = key;
-  const pieces = state.tab === "needs" ? needsTab() : state.tab === "unconfirmed" ? listTab("unconfirmed") : state.tab === "failed" ? listTab("failed")
+  const pieces = state.tab === "setup" ? setupTab() : state.tab === "needs" ? needsTab() : state.tab === "applied" ? applicationsTab("applied") : state.tab === "not_applied" ? applicationsTab("not_applied")
     : state.tab === "answers" ? answersTab() : state.tab === "sites" ? sitesTab() : activityTab();
-  main.replaceChildren(...pieces);
+  main.replaceChildren(...pieces.filter(x => x !== null && x !== undefined));
 }
 async function refresh(force) {
   try {
     const [ov, ib] = await Promise.all([get("/api/overview"), get("/api/inbox")]);
     state.overview = ov; state.inbox = ib; state.offline = "";
+    if (state.tab === "setup") state.setup = await get("/api/setup");
     if (state.tab === "answers") state.answers = await get("/api/answers");
     if (state.tab === "sites") state.sites = await get("/api/sites");
   } catch (e) {

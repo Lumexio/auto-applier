@@ -125,3 +125,7 @@ prompts/
 .prompts/
 memory-bank/
 .specify/
+
+# Local dashboard worker and login controls
+.worker-*
+.login-*

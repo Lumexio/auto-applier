@@ -79,6 +79,8 @@ class AgentHandler(BaseHandler):
         if stop.kind == "login":
             return LoginRequired(reason)
         if stop.kind == "needs_input":
+            if stop.reason.startswith(("the form shows errors:", "the site rejected the last step:")):
+                return UnsupportedForm(reason)
             return NeedsHumanInput([{"label": g, "kind": "text", "options": [], "reason": stop.reason} for g in (stop.gaps or [stop.reason])])
         return UnsupportedForm(reason)
 

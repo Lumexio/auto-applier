@@ -28,6 +28,7 @@ from llm_client import LLMError, chat_json, context_budget, estimate_tokens, for
 from stage2_filter.relevance import skill_in
 
 DEFAULT_ANSWERS_CFG = {
+    "validate_prefilled": False,       # recheck saved screening answers against facts / approved answers
     "enabled": True,
     "accept_consents": True,          # tick privacy-policy / terms / "information is accurate" boxes
     "open_ended": "propose",          # essays: "review" parks them untouched | "propose" drafts one from your sources and parks it for your OK | "generate" fills a verified draft in
@@ -694,7 +695,9 @@ def plan_answers(questions: list[Question], ctx: AnswerContext) -> Plan:
 
     for q in questions:
         if q.value:
-            continue                                                    # the page or an earlier step already filled it
+            contact_field = any(re.search(pattern, q.key) for pattern, _ in _PROFILE_RULES)
+            if not ctx.setting("validate_prefilled") or contact_field:
+                continue
 
         banked = ctx.banked(q)
         result: Answer | Blocked | None = deliver(q, banked, "bank", f"bank:{q.key}") if banked else apply_rules(q, ctx)
@@ -823,7 +826,7 @@ class QuestionSolver:
             if q.id in plan.proposals:
                 entry["proposal"] = asdict(plan.proposals[q.id])
             self._audit.append({"unanswered": entry})
-            if q.required:
+            if q.required or (q.value and self.cfg.get("validate_prefilled")):
                 report.unanswered.append(entry)
         report.skipped_optional = plan.skipped_optional
         self._audit.extend({"answered": a} for a in report.answered)

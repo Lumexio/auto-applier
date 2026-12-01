@@ -462,3 +462,14 @@ def test_sloppy_but_honest_model_formatting_is_understood_without_trusting_inven
     with patch("answerer.chat_json", return_value=reply((1, "Yes", "seniority is senior, so mentoring is expected"))):
         plan = plan_answers([question], ctx())
     assert plan.answers[0].value == "Yes" and plan.answers[0].basis == "profile.seniority"
+
+
+def test_prefilled_screening_answers_are_rechecked_when_enabled():
+    sponsorship = q('Will you require sponsorship?', kind='radio', options=['Yes', 'No'], value='Yes')
+    plan = plan_answers([sponsorship], ctx(cfg={'validate_prefilled': True}))
+    assert len(plan.answers) == 1
+    assert plan.answers[0].value == 'No'
+    assert plan_answers([sponsorship], ctx()).answers == []
+    criminal = q('Have you been convicted of a crime?', kind='radio', options=['Yes', 'No'], value='No')
+    plan = plan_answers([criminal], ctx(cfg={'validate_prefilled': True}))
+    assert plan.unanswered == [criminal]

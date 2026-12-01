@@ -179,3 +179,31 @@ def test_solver_answers_a_real_form_from_the_fact_sheet_and_parks_what_it_cannot
             assert report.blocking and [u["label"] for u in report.unanswered] == ["Why do you want to work at Acme?"]
             assert "to draw on" in report.unanswered[0]["reason"]
             assert len(report.answered) >= 7
+
+
+def test_application_dialog_is_not_hidden_by_a_later_messaging_dialog():
+    html = '''<div role="dialog"><h2>Apply to Example</h2>
+    <label for="phone">Mobile phone number</label><input id="phone" required></div>
+    <div role="dialog"><h2>Messaging</h2><button>Close conversation</button></div>'''
+    with pages(html) as opened:
+        if not _require_a_browser(opened):
+            return
+        for engine, session, _page in opened:
+            qs = parse_questions(session.extract_questions())
+            assert len(qs) == 1, engine
+            assert qs[0].label == 'Mobile phone number', engine
+
+
+def test_radio_question_aria_labels_do_not_replace_yes_no_option_values():
+    html = '''<div role="dialog"><fieldset><legend>Are you authorized to work? *</legend>
+    <input type="radio" name="auth" aria-label="Are you authorized to work? *" value="Yes">
+    <input type="radio" name="auth" aria-label="Are you authorized to work? *" value="No">
+    </fieldset></div>'''
+    with pages(html) as opened:
+        if not _require_a_browser(opened):
+            return
+        for engine, session, _page in opened:
+            qs = parse_questions(session.extract_questions())
+            assert len(qs) == 1, engine
+            assert qs[0].options == ['Yes', 'No'], engine
+            assert qs[0].required, engine

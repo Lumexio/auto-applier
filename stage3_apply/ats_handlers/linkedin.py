@@ -81,9 +81,32 @@ class LinkedInHandler(BaseHandler):
         if hasattr(self.session, "wait_for_timeout"):
             self.session.wait_for_timeout(2000)
 
+        # LinkedIn may show a reminder before the application dialog. Its
+        # continue control is a link, not the form's Next button.
+        reminder_continue = "a:has-text('Continue applying')"
+        if hasattr(self.session, "has") and self.session.has(reminder_continue):
+            self.session.click(reminder_continue)
+            if hasattr(self.session, "wait_for_timeout"):
+                self.session.wait_for_timeout(2000)
+
         step_count = 0
+        resume_uploaded = False
         while step_count < 10:
             step_count += 1
+            resume_path = (profile.get("attachments") or {}).get("resume_path")
+            if (not resume_uploaded and resume_path and hasattr(self.session, "has")
+                    and self.session.has("input[type='file']") and hasattr(self.session, "upload")):
+                self.session.upload("input[type='file']", resume_path)
+                resume_uploaded = True
+                if hasattr(self.session, "wait_for_timeout"):
+                    self.session.wait_for_timeout(2000)
+            elif (not resume_uploaded and resume_path and hasattr(self.session, "has")
+                  and self.session.has("button:has-text('Upload resume')")
+                  and hasattr(self.session, "upload_resume_button")):
+                self.session.upload_resume_button("button:has-text('Upload resume')", resume_path)
+                resume_uploaded = True
+                if hasattr(self.session, "wait_for_timeout"):
+                    self.session.wait_for_timeout(2000)
             self._solve_questions()          # screening questions on this step of the Easy Apply dialog
 
             is_review = hasattr(self.session, "has") and (
@@ -119,8 +142,10 @@ class LinkedInHandler(BaseHandler):
                     self.session.wait_for_timeout(1500)
                 continue
 
-            break
+            raise UnsupportedForm(f"{self.name}: application did not reach a review or submit step")
 
+        if not is_submit:
+            raise UnsupportedForm(f"{self.name}: application exceeded the step limit before review")
         yield Step(name="easy_apply_completed", fields=[])
 
     def submit(self) -> SubmissionResult:

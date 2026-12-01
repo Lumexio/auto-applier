@@ -148,6 +148,15 @@ class PlaywrightSession:
         if p.is_file() and self.page.locator(selector).count() > 0:
             self.page.set_input_files(selector, str(p.resolve()))
 
+    def upload_resume_button(self, selector: str, path: str) -> None:
+        """Upload through a chooser when a site creates no persistent file input."""
+        p = Path(path)
+        if not p.is_file():
+            raise FileNotFoundError(path)
+        with self.page.expect_file_chooser() as chooser:
+            self.page.locator(selector).first.click()
+        chooser.value.set_files(str(p.resolve()))
+
     def click(self, selector: str) -> None:
         if self.page.locator(selector).count() > 0:
             self._remember_pages()
@@ -743,7 +752,7 @@ def stage3_run(
             page = context.pages[0] if context.pages else context.new_page()
             session = PlaywrightSession(page, context)
 
-            for job in jobs:
+            for job_index, job in enumerate(jobs):
                 if should_stop and should_stop():
                     print("[Stage 3] Shutdown requested. Stopping before the next application.")
                     break
@@ -761,8 +770,13 @@ def stage3_run(
                 blocked = None if is_dry_run else limiter.blocked_reason(url)
                 if blocked == "daily":
                     print("[Stage 3] Daily application limit reached. Stopping for this cycle.")
+                    if state:
+                        for waiting in jobs[job_index:]:
+                            state.log_event("INFO", "stage3", "application_deferred", "Waiting: daily application limit reached.", run_id=run_id, job_id=str(waiting.get("id", waiting["apply_url"])))
                     break
                 if blocked == "domain":
+                    if state:
+                        state.log_event("INFO", "stage3", "application_deferred", "Waiting: hourly limit for this job site reached.", run_id=run_id, job_id=job_id)
                     domain = extract_domain(url)
                     if domain not in limited_domains:
                         limited_domains.add(domain)
@@ -804,6 +818,17 @@ def stage3_run(
                     job_profile, resume_note = resume_pick.for_job(profile, job) if stage3_cfg.get("resume_per_job", True) else (profile, "")
                     if resume_note:
                         print(f"[Stage 3] Resume for this job: {resume_note}")
+                    if not is_dry_run and profile.get("auto_submit_require_known_salary"):
+                        salary = job.get("salary_min")
+                        floor = profile.get("min_salary") or 0
+                        if not isinstance(salary, (int, float)) or salary < floor:
+                            tx.mark("needs_review", ats=handler.name, error="Confirm annual salary meets your minimum before applying.", error_code="salary_review")
+                            continue
+                    if not is_dry_run and profile.get("auto_submit_require_known_location"):
+                        city = str(profile.get("auto_submit_local_city") or "").casefold()
+                        if not job.get("remote") and (not city or city not in str(job.get("location", "")).casefold()):
+                            tx.mark("needs_review", ats=handler.name, error="Confirm this job is remote or located in your target city before applying.", error_code="location_review")
+                            continue
                     handler.prepare(
                         job_profile,
                         job,
@@ -848,6 +873,12 @@ def stage3_run(
                         continue
 
                     baseline_url = session.current_url()
+                    if on_tick:
+                        on_tick()
+                    if should_stop and should_stop():
+                        if tx:
+                            tx.mark("needs_review", ats=handler.name, error="Stopped before submission. Prepared application was not sent.", error_code="stopped")
+                        continue
                     submit_attempted = True
                     res = handler.submit()
                     if not res.ok:

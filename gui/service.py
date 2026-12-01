@@ -18,17 +18,19 @@ from typing import Any, Iterator
 
 import fit_review
 import outreach_queue
+import worker_control
 from form_questions import WHOLE_LIST_MAX, normalize_key
 from sites import DEFAULT_PROBATION
 from state import StateStore
 from tui import data
+from gui import setup, login
 
 MAX_ANSWER_CHARS = 4000
 SHOWN_STEPS = 80
 SHOWN_DESCRIPTION = 3500
 # The only files of a job's folder the browser may ask for: the form's picture, the picture taken when it went wrong, and the
 # agent's per-step pictures.
-_FILE_NAME = re.compile(r"^(form_snapshot\.png|failure\.png|trace/step_[0-9A-Za-z_-]{1,40}\.png)\Z")        # \Z: "$" would also accept a trailing newline
+_FILE_NAME = re.compile(r"^(form_snapshot\.png|failure\.png|review\.txt|trace/step_[0-9A-Za-z_-]{1,40}\.png)\Z")        # \Z: "$" would also accept a trailing newline
 
 
 class ActionError(Exception):
@@ -115,7 +117,11 @@ class Desk:
         now = snap.now
         return {
             "db": snap.db_ok,
-            "daemon": {"state": d.state, "pid": d.pid, "activity": _clip(d.activity, 160)},
+            "daemon": {"state": d.state, "pid": d.pid, "activity": _clip(d.activity, 160),
+                       "cycle_running": d.cycle_running,
+                       "next_cycle": d.next_cycle.isoformat() if d.next_cycle else None,
+                       "stopping": (self.root / worker_control.STOP).exists(),
+                       "run_requested": (self.root / worker_control.RUN_NOW).exists()},
             "mode": snap.mode,
             "today": snap.today,
             "cap": {"used": snap.cap_used, "limit": snap.cap_limit},
@@ -125,7 +131,56 @@ class Desk:
             "recent": [self._app_summary(a) for a in snap.recent[:40]],
             "log": [_clip(line, 240) for line in snap.log[-30:]],
             "alerts": self._alerts(snap),
+            "outcomes": self._outcomes(),
         }
+
+    def _outcomes(self) -> list[dict[str, Any]]:
+        with self.reader() as s:
+            if s is None:
+                return []
+            rows = s.conn.execute("""SELECT j.id AS job_id, j.title, j.company,
+                COALESCE(a.status, 'pending') AS status,
+                CASE WHEN a.status = 'submitted' THEN 'Submission confirmed.'
+                     WHEN a.status = 'in_progress' THEN 'Application is being processed.'
+                     ELSE COALESCE(a.error_message, (SELECT e.payload FROM events e
+                    WHERE e.job_id = j.id AND e.event = 'application_deferred'
+                    ORDER BY e.id DESC LIMIT 1), 'Queued for the next run.') END AS detail,
+                COALESCE(a.finished_at, a.started_at, j.updated_at) AS happened
+                FROM jobs j LEFT JOIN applications a ON a.job_id = j.id
+                ORDER BY happened DESC LIMIT 100""").fetchall()
+            return [{"job_id": r["job_id"], "title": r["title"], "company": r["company"],
+                     "status": r["status"], "detail": r["detail"], "when": r["happened"]} for r in rows]
+
+    def _do_worker(self, args: dict[str, Any]) -> dict[str, Any]:
+        try:
+            message = worker_control.control(self.root, self.db_path, args.get("command"))
+        except (ValueError, OSError) as e:
+            raise ActionError(str(e)) from e
+        return {"ok": True, "message": message}
+
+    def settings(self) -> dict[str, Any]:
+        return {**setup.settings(self.root), "login": login.status(self.root)}
+
+    def _do_save_settings(self, args: dict[str, Any]) -> dict[str, Any]:
+        try:
+            return setup.save_settings(self.root, args)
+        except ValueError as e:
+            raise ActionError(str(e)) from e
+
+    def upload_resume(self, name: str, content: bytes) -> dict[str, Any]:
+        try:
+            return setup.upload_resume(self.root, name, content)
+        except ValueError as e:
+            raise ActionError(str(e)) from e
+
+    def _do_login(self, args: dict[str, Any]) -> dict[str, Any]:
+        try:
+            with setup.LOCK:
+                if args.get("command") == "close":
+                    return login.close(self.root)
+                return login.start(self.root, self.db_path, args.get("platform"), self._text(args, "url", 2000))
+        except ValueError as e:
+            raise ActionError(str(e)) from e
 
     @staticmethod
     def _alerts(snap: Any) -> list[str]:
@@ -150,13 +205,16 @@ class Desk:
         with self.reader() as s:
             if s is None:
                 return {"db": False, "questions": [], "fit": [], "probation": [], "apply_by_hand": [], "verify": [], "other": [],
-                        "unconfirmed": [], "failed": [], "outreach": [], "counts": {}}
+                        "unconfirmed": [], "failed": [], "submitted": [], "skipped": [], "outreach": [], "counts": {}}
+            drafts = self._drafts(s)
             questions = self._questions(s)
             fit = self._fit(s)
             probation = self._probation(s)
             parked = self._parked(s)
             unconfirmed = self._by_status(s, "unconfirmed")
             failed = self._by_status(s, "failed")
+            submitted = self._by_status(s, "submitted")
+            skipped = self._by_status(s, "skipped") + self._by_status(s, "duplicate")
             outreach = self._outreach(s)
             outreach_approved = len(s.outreach_queue_rows("approved"))
         by_kind = {k: [p for p in parked if p["kind"] == k] for k in ("apply", "verify", "other")}
@@ -165,10 +223,27 @@ class Desk:
             "questions": len(questions), "fit": len(disputed), "probation": sum(len(p["jobs"]) for p in probation),
             "apply_by_hand": len(by_kind["apply"]), "verify": len(by_kind["verify"]), "other": len(by_kind["other"]),
             "unconfirmed": len(unconfirmed), "failed": len(failed), "outreach": len(outreach), "outreach_approved": outreach_approved,
+            "submitted": len(submitted), "skipped": len(skipped),
         }
-        counts["needs_you"] = sum(counts[k] for k in ("questions", "fit", "apply_by_hand", "verify", "other", "outreach")) + len(probation)
-        return {"db": True, "questions": questions, "fit": fit, "probation": probation, "apply_by_hand": by_kind["apply"],
-                "verify": by_kind["verify"], "other": by_kind["other"], "unconfirmed": unconfirmed, "failed": failed, "outreach": outreach, "counts": counts}
+        counts["needs_you"] = sum(counts[k] for k in ("questions", "fit", "apply_by_hand", "verify", "other", "outreach", "unconfirmed")) + len(probation)
+        return {"db": True, "drafts": drafts, "questions": questions, "fit": fit, "probation": probation, "apply_by_hand": by_kind["apply"],
+                "verify": by_kind["verify"], "other": by_kind["other"], "unconfirmed": unconfirmed, "failed": failed,
+                "submitted": submitted, "skipped": skipped, "outreach": outreach, "counts": counts}
+
+    def _drafts(self, s: StateStore) -> list[dict[str, Any]]:
+        """Dry-run previews are events, never application attempts or submissions."""
+        rows = s.conn.execute("""
+            SELECT e.job_id, MAX(e.occurred_at) AS prepared_at, j.title, j.company,
+                   COALESCE(j.apply_url, j.url) AS url
+            FROM events e JOIN jobs j ON j.id = e.job_id
+            WHERE e.event = 'dry_run_prepared'
+              AND NOT EXISTS (SELECT 1 FROM applications a WHERE a.job_id = e.job_id
+                              AND a.status IN ('submitted', 'unconfirmed'))
+            GROUP BY e.job_id ORDER BY prepared_at DESC LIMIT 100
+        """).fetchall()
+        return [{**self._job(r), "when": r["prepared_at"],
+                 "snapshot": (self.folder(r["job_id"]) / "form_snapshot.png").is_file(),
+                 "review": (self.folder(r["job_id"]) / "review.txt").is_file()} for r in rows]
 
     @staticmethod
     def _outreach(s: StateStore) -> list[dict[str, Any]]:
@@ -240,7 +315,7 @@ class Desk:
                  WHERE a.status = ? ORDER BY COALESCE(a.finished_at, a.started_at) DESC LIMIT ?""",
             (status, limit),
         ).fetchall()
-        return [{**self._job(r), "detail": _clip(r["error_message"], 300), "error_code": r["error_code"] or "", "site": r["ats"] or "",
+        return [{**self._job(r), "status": r["status"], "detail": _clip(r["error_message"], 300), "error_code": r["error_code"] or "", "site": r["ats"] or "",
                  "attempts": r["attempts"] or 0, "when": r["finished_at"] or r["started_at"] or ""} for r in rows]
 
     def _probation(self, s: StateStore) -> list[dict[str, Any]]:
@@ -339,7 +414,7 @@ class Desk:
         handler = getattr(self, f"_do_{action}", None) if re.fullmatch(r"[a-z_]{1,40}", action or "") else None
         if handler is None:
             raise ActionError("Unknown action.")
-        if not self.db_path.is_file():
+        if action not in ("worker", "save_settings", "login") and not self.db_path.is_file():
             raise ActionError("There is no database yet: the daemon has never run in this folder.")
         return handler(args)
 
