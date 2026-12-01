@@ -721,3 +721,17 @@ def test_stage_3_marks_closed_postings_permanently_and_a_disabled_agent_never_to
             store.close()
     finally:
         ats.stop()
+
+
+def test_linkedin_clicked_apply_notice_is_not_a_form_error():
+    notice = 'Job moved to In progress under Clicked apply.'
+    snap = snap_with(errors=[notice, 'Phone number is invalid'])
+    assert snap.errors == ['Phone number is invalid']
+
+
+def test_form_error_messages_are_not_created_as_answerable_questions():
+    from stage3_apply.ats_handlers.agent_handler import AgentHandler
+    from stage3_apply.ats_handlers import UnsupportedForm
+    from agent import AgentStop
+    error = AgentHandler._exception_for(AgentStop('needs_input', 'the form shows errors: invalid field', ['invalid field']))
+    assert isinstance(error, UnsupportedForm)

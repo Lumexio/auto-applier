@@ -17,12 +17,13 @@ from __future__ import annotations
 
 import json
 import mimetypes
+import os
 import secrets
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, urlparse, unquote
 
 from gui.service import ActionError, Desk
 
@@ -36,7 +37,7 @@ CSP = ("default-src 'none'; img-src 'self'; style-src 'unsafe-inline'; script-sr
 
 class DeskServer(ThreadingHTTPServer):
     daemon_threads = True
-    allow_reuse_address = False         # on Windows SO_REUSEADDR lets a second program share the port
+    allow_reuse_address = os.name != "nt"  # Unix needs this for prompt restarts; Windows permits port sharing.
 
     def __init__(self, desk: Desk, host: str = "127.0.0.1", port: int = 8765) -> None:
         if host not in ("127.0.0.1", "localhost", "::1"):
@@ -131,6 +132,8 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if url.path == "/api/overview":
                 return self._json(desk.overview())
+            if url.path == "/api/setup":
+                return self._json(desk.settings())
             if url.path == "/api/inbox":
                 return self._json(desk.inbox())
             if url.path == "/api/sites":
@@ -156,10 +159,27 @@ class Handler(BaseHTTPRequestHandler):
         if not self._own_origin():
             return self._refuse(403, "Not allowed from here.")
         url = urlparse(self.path)
-        if url.path != "/api/act":
+        if url.path not in ("/api/act", "/api/resume"):
             return self._refuse(404, "Not found.")
         if not self._has_token(parse_qs(url.query)):
             return self._refuse(403, "Reload the page.")
+        if url.path == "/api/resume":
+            try:
+                length = int(self.headers.get("Content-Length") or 0)
+            except ValueError:
+                length = 0
+            if not 0 < length <= 2 * 1024 * 1024:
+                self._discard_body(length)
+                return self._refuse(413, "Choose a PDF smaller than 2 MB.")
+            if self.headers.get("Content-Type") != "application/pdf":
+                self._discard_body(length)
+                return self._refuse(415, "PDF files only.")
+            try:
+                return self._json(self.server.desk.upload_resume(unquote(self.headers.get("X-File-Name") or "resume.pdf"), self.rfile.read(length)))
+            except ActionError as e:
+                return self._refuse(400, str(e))
+            except Exception:
+                return self._refuse(500, "The résumé could not be saved.")
         if (self.headers.get("Content-Type") or "").split(";")[0].strip().lower() != "application/json":
             return self._refuse(415, "JSON only.")
         try:

@@ -80,7 +80,10 @@ _EXTRACT_BODY = r"""
   const dialogs = deepAll(document, '[role="dialog"], [aria-modal="true"], dialog[open]').filter(isVisible);
   const formScore = (f) => deepAll(f, 'input:not([type="hidden"]), select, textarea').filter(isVisible).length;
   const forms = Array.from(document.querySelectorAll('form')).filter(isVisible).sort((a, b) => formScore(b) - formScore(a));
-  const root = dialogs.length ? dialogs[dialogs.length - 1] : (forms.length && formScore(forms[0]) > 0 ? forms[0] : document.body);
+  // A LinkedIn messaging dialog can follow the application in DOM order.
+  // Prefer the dialog containing the application controls over an empty chat.
+  const rankedDialogs = dialogs.slice().reverse().sort((a, b) => formScore(b) - formScore(a));
+  const root = rankedDialogs.length ? rankedDialogs[0] : (forms.length && formScore(forms[0]) > 0 ? forms[0] : document.body);
 
   const out = [];
   const groups = new Map();
@@ -105,7 +108,11 @@ _EXTRACT_BODY = r"""
       const optLabel = labelFor(el) || el.value;
       el.setAttribute('data-aa-id', String(q.id));
       el.setAttribute('data-aa-opt', String(q.members.length));
-      q.members.push({ el, text: clean((ownLabel ? labelText(ownLabel) : '') || labelText(el.closest('label')) || el.getAttribute('aria-label') || el.value) });
+      let optionText = clean((ownLabel ? labelText(ownLabel) : '') || labelText(el.closest('label')) || el.getAttribute('aria-label') || el.value);
+      // Some LinkedIn radios repeat the question as aria-label while the
+      // actual Yes/No choice is carried by the input value.
+      if (optionText === groupLabelOf(el) && el.value && el.value !== 'on') optionText = clean(el.value);
+      q.members.push({ el, text: optionText });
       q.options.push(q.members[q.members.length - 1].text || optLabel);
       if (isRequired(el, optLabel)) q.required = true;
       continue;

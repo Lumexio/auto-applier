@@ -29,6 +29,7 @@ import retrieval
 import llm_client
 import outreach_queue
 import reverify
+from worker_control import RUN_NOW, STOP, STARTING
 from config_loader import section_fingerprints
 from llm_client import check_health, detect_context_tokens, probe_roles
 
@@ -152,6 +153,9 @@ class Daemon:
 
     def _beat(self) -> None:
         """The lock heartbeat, plus a fresh status file now and then."""
+        if Path(STOP).exists():
+            self.running = False
+            self._stop.set()
         self.state.heartbeat()
         self._publish_status()
 
@@ -196,10 +200,17 @@ class Daemon:
         """Interruptible sleep that keeps the lock heartbeat alive and wakes immediately on shutdown."""
         deadline = time.monotonic() + seconds
         while self.running:
+            self._beat()
+            if not self.running:
+                break
+            if Path(RUN_NOW).exists():
+                Path(RUN_NOW).unlink(missing_ok=True)
+                print("[Daemon] Run now requested from dashboard.")
+                break
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 break
-            if self._stop.wait(min(10.0, remaining)):
+            if self._stop.wait(min(1.0, remaining)):
                 break
             self._beat()
 
@@ -211,7 +222,7 @@ class Daemon:
             try:
                 self.run_cycle(dry_run=dry_run)
                 failures = 0
-                wait = interval
+                wait = int(self.config.get("daemon", {}).get("interval_seconds", interval))
             except Exception as e:
                 failures += 1
                 wait = backoff_seconds(failures, interval)
@@ -231,6 +242,13 @@ class Daemon:
         return json.loads(self.profile_path.read_text(encoding="utf-8"))
 
     def run_cycle(self, dry_run: bool = False) -> None:
+        updated_config = load_yaml_config(str(self.config_path))
+        old_llm, new_llm = self.config.get("llm", {}), updated_config.get("llm", {})
+        if all(old_llm.get(k) == new_llm.get(k) for k in ("model", "endpoint", "context_tokens")):
+            if "effective_context_tokens" in old_llm:
+                new_llm["effective_context_tokens"] = old_llm["effective_context_tokens"]
+        self.config = updated_config
+        self.config_sections = section_fingerprints(load_yaml_config(str(self.config_path)))
         instructions.load_from(self.config)                 # your standing instructions, re-read every cycle
         retrieval.configure(self.config)                    # how passages of your resumes are found (keyword / hybrid)
         agent_skills.load_from(self.config)                 # and the agent's skills (skills/ and me/skills/)
@@ -351,6 +369,7 @@ class Daemon:
             print("[Daemon] Error: Another daemon instance is actively running. Exiting.")
             sys.exit(1)
 
+        Path(STARTING).unlink(missing_ok=True)
         browser_cfg = self.config.get("browser", {})
         if browser_cfg.get("auto_sync_system_cookies") and browser_cfg.get("type", "firefox") == "firefox":
             target_profile = Path(browser_cfg.get("user_data_dir", "./.browser_profile")) / "firefox"
@@ -384,6 +403,7 @@ class Daemon:
             daemon_status.remove(self.status_file)
             self.state.release_lock()
             self.state.close()
+            Path(STOP).unlink(missing_ok=True)
 
 
 def open_login_session(url: str = "", user_data_dir: str = "./.browser_profile", browser_type: str = "firefox") -> None:

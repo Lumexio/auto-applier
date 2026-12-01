@@ -131,3 +131,29 @@ def test_parse_generic_career_links_fallback() -> None:
     assert "Infrastructure Architect" in titles
     assert "Lead Product Designer" in titles
     assert "About Us" not in titles
+
+
+def test_current_linkedin_button_cards_keep_metadata_and_dedupe_nested_keys():
+    html = '''
+    <div role="button" componentkey="job-card-component-ref-123456">
+      <div componentkey="job-card-component-ref-123456">
+        <p><span>Software Engineer (Verified job)</span><span>Software Engineer</span></p>
+        <p>Example &amp; Co</p><p>United States (Remote)</p>
+        <p>$75K/yr - $105K/yr</p><p>Posted 2 days ago</p>
+      </div>
+    </div>
+    <a href="/jobs/view/123456">Software Engineer</a>
+    <div role="button" componentkey="job-card-component-ref-654321">
+      <p>Software Developer</p><p>Local Company</p><p>El Paso, TX</p>
+    </div>'''
+    jobs = parse_jobs_from_html(html, 'https://www.linkedin.com/jobs/search-results/')
+    assert len(jobs) == 2
+    assert jobs[0]['title'] == 'Software Engineer'
+    assert jobs[0]['company'] == 'Example & Co'
+    assert jobs[0]['location'] == 'United States (Remote)'
+    assert jobs[0]['salary_min'] == 75000
+    assert jobs[0]['salary_max'] == 105000
+    assert jobs[0]['remote'] is True
+    assert jobs[1]['apply_url'] == 'https://www.linkedin.com/jobs/view/654321'
+    assert jobs[1]['company'] == 'Local Company'
+    assert jobs[1]['remote'] is False
