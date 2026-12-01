@@ -51,13 +51,13 @@ def settings(cfg: dict[str, Any] | None) -> dict[str, Any]:
     return {**DEFAULTS, **((cfg or {}).get("outreach") or {})}
 
 
-def check_text(text: str | None) -> str:
-    """The message as it will be sent, or ValueError saying what is wrong with it."""
+def check_text(text: str | None, limit: int = MAX_CHARS) -> str:
+    """The message as it will be sent, or ValueError saying what is wrong with it. ``limit``: a direct message may be longer."""
     text = " ".join((text or "").split())
     if not text:
         raise ValueError("The message is empty.")
-    if len(text) > MAX_CHARS:
-        raise ValueError(f"The message has {len(text)} characters; LinkedIn takes at most {MAX_CHARS}.")
+    if len(text) > limit:
+        raise ValueError(f"The message has {len(text)} characters; LinkedIn takes at most {limit}.")
     return text
 
 
@@ -75,7 +75,7 @@ def hold_for_approval(state: Any, cfg: dict[str, Any] | None, job_id: str, job: 
     if len(state.outreach_queue_rows("awaiting")) >= int(opts["max_waiting"]):
         return f"[Outreach] {int(opts['max_waiting'])} messages are already waiting for you; not drafting one for {who} (python outreach_queue.py list)."
     try:
-        text = check_text(text)
+        text = check_text(text)                    # the channel is only known when it is sent, so a queued note must fit a connection request
     except ValueError as e:
         return f"[Outreach] The draft for {who} was not usable ({e}); nothing queued."
     queued = state.queue_outreach(job_id, job.get("company", ""), job.get("title", ""), recruiter.name, recruiter.profile_url, text)

@@ -442,70 +442,75 @@ def _handle_recruiter_outreach(
     app_dir: Path,
     cfg: dict[str, Any],
     is_dry_run: bool,
-) -> None:
-    outreach_cfg = cfg.get("outreach", {})
+) -> str:
+    """After an application went through: find the recruiter or hiring manager the posting shows, draft a note from your resumes, then
+    queue it for your OK (``outreach.approval: true``) or send it at once within ``outreach.max_per_day`` (``approval: false``).
+
+    Procedure: skills/recruiter-outreach-discovery/SKILL.md. Returns what happened ("" = outreach is off), for the log and the tests.
+    """
+    import outreach_queue
+
+    outreach_cfg = outreach_queue.settings(cfg)
     # Opt-in: outreach drives a real LinkedIn account, so it only runs when explicitly enabled.
     if not outreach_cfg.get("enabled", False) or not state:
-        return
+        return ""
 
     # With approval (the default) a drafted note is only queued for you; the daily cap then applies when the approved ones are sent (outreach_queue.py).
     approval = outreach_cfg.get("approval", True)
-    max_per_day = outreach_cfg.get("max_per_day", 5)
+    max_per_day = int(outreach_cfg.get("max_per_day", 5))
     daily_count = state.get_outreach_count_today()
     if not approval and daily_count >= max_per_day:
         print(f"[Outreach] Daily recruiter outreach limit reached ({daily_count}/{max_per_day}). Pausing.")
-        return
+        return "daily_limit"
 
     try:
-        from outreach import (
-            craft_outreach_message,
-            extract_recruiter_from_job_page,
-            search_company_recruiter,
-            send_recruiter_outreach,
-        )
+        from outreach import draft_note, extract_recruiter_from_job_page, search_company_recruiter, send_recruiter_outreach
 
         own_profile = [profile.get("linkedin")]
         recruiter = extract_recruiter_from_job_page(session, exclude_urls=own_profile)
-        if not recruiter:
+        if not recruiter and outreach_cfg.get("search_company", True):
             recruiter = search_company_recruiter(session, job.get("company", ""), exclude_urls=own_profile)
+        if not recruiter:
+            print(f"[Outreach] No recruiter or hiring manager is shown for {job.get('title', '?')} @ {job.get('company', '?')}.")
+            return "no_recruiter"
+        if state.has_recruiter_been_contacted(recruiter.profile_url):
+            print(f"[Outreach] Recruiter {recruiter.name} already contacted. Skipping.")
+            return "already_contacted"
 
-        if recruiter:
-            if state.has_recruiter_been_contacted(recruiter.profile_url):
-                print(f"[Outreach] Recruiter {recruiter.name} already contacted. Skipping.")
-                return
-
-            msg = craft_outreach_message(
-                profile,
-                job,
-                recruiter.name,
-                template=outreach_cfg.get("template"),
-                llm_config=cfg.get("llm"),
-            )
-            if approval:
-                import outreach_queue
-
-                print(outreach_queue.hold_for_approval(state, cfg, job_id, job, recruiter, msg))
-                return
-            outreach_shot = app_dir / "recruiter_outreach.png"
-            channel, out_status = send_recruiter_outreach(
-                session,
-                recruiter,
-                msg,
-                is_dry_run=is_dry_run,
-                screenshot_path=outreach_shot,
-            )
-            state.record_outreach(
-                job_id=job_id,
-                company=job.get("company", ""),
-                recruiter_name=recruiter.name,
-                recruiter_url=recruiter.profile_url,
-                message_text=msg,
-                channel=channel,
-                status=out_status,
-            )
-            print(f"[Outreach] Logged outreach for {recruiter.name} ({channel} -> {out_status})")
+        # A note waiting for your OK may later go out as a connection request, so it must fit one; one sent now may use the message's room.
+        note = draft_note(profile, job, recruiter, cfg, limit=outreach_queue.MAX_CHARS if approval else None)
+        how = "drafted from " + (", ".join(note.sources) or "no matching line of your resumes")
+        if note.problems:
+            how += f"; the model's draft was refused ({'; '.join(note.problems[:2])}), so a plain note was used"
+        print(f"[Outreach] Note for {recruiter.name}: {how}.")
+        try:
+            (app_dir / "outreach_note.json").write_text(json.dumps(
+                {"recruiter": recruiter.name, "title": recruiter.title, "profile": recruiter.profile_url, "text": note.text,
+                 "origin": note.origin, "sources": note.sources, "refused_because": note.problems}, ensure_ascii=False, indent=2), encoding="utf-8")
+        except OSError:
+            pass
+        if approval and is_dry_run:                # nothing was sent, so no "I just applied" note may wait to be approved and sent later
+            print(f"[Outreach] [DRY RUN] Note for {recruiter.name} written to {app_dir / 'outreach_note.json'}; not queued.")
+            return "dry_run"
+        if approval:
+            print(outreach_queue.hold_for_approval(state, cfg, job_id, job, recruiter, note.text))
+            return "queued"
+        channel, out_status = send_recruiter_outreach(
+            session, recruiter, note.text, is_dry_run=is_dry_run, screenshot_path=app_dir / "recruiter_outreach.png")
+        state.record_outreach(
+            job_id=job_id,
+            company=job.get("company", ""),
+            recruiter_name=recruiter.name,
+            recruiter_url=recruiter.profile_url,
+            message_text=note.text,
+            channel=channel,
+            status=out_status,
+        )
+        print(f"[Outreach] Logged outreach for {recruiter.name} ({channel} -> {out_status})")
+        return out_status
     except Exception as e:
         print(f"[Outreach] Note: Recruiter outreach encountered error: {e}")
+        return "error"
 
 
 def _count_clean_run(state: Any, page_url: str, job_id: str, probation: dict[str, Any]) -> None:

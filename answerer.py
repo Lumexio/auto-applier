@@ -20,7 +20,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
-from evidence import Drafted, NoEvidence, Passage, PassageStore, draft_answer, grounded, norm
+from evidence import Drafted, NoEvidence, Passage, PassageStore, draft_answer, grounded, norm, word_limit
 from facts import flatten, get_path, merged_view, render_lines
 from form_questions import WHOLE_LIST_MAX, Question, clean_label, match_option, normalize_key, parse_questions
 import instructions
@@ -36,6 +36,8 @@ DEFAULT_ANSWERS_CFG = {
     "query_rewrites": 1,              # when the search finds nothing the model may write a better search query this many times (0 = never)
     "evidence_passages": 6,           # how many passages of your sources one question may be shown
     "require_independent_verifier": False,   # True: a draft is only trusted when a DIFFERENT model than the author confirmed it (models.tasks.verify)
+    "fill_short_open_ended_words": 0,  # >0: a SHORT open-ended answer (a one-line field, or a box that allows at most this many words) whose
+                                       # draft passed every check is filled in even with open_ended "propose"; longer essays still wait for you
 }
 
 _COUNTRIES = {
@@ -655,12 +657,21 @@ def _answer_from_evidence(q: Question, ctx: AnswerContext, plan: Plan, essay: bo
         plan.unanswered.append(q)
         plan.reasons[q.id] = shaped.reason if isinstance(shaped, Blocked) else "a fact being absent is not a reason to deny anything"
         return
-    if drafted.verified and (not essay or ctx.setting("open_ended") == "generate"):
+    if drafted.verified and (not essay or ctx.setting("open_ended") == "generate" or _short_enough(q, str(shaped.value), ctx)):
         plan.answers.append(shaped)
         return
     plan.unanswered.append(q)
     plan.reasons[q.id] = "drafted from your sources but not filled in: " + (drafted.note if not drafted.verified else "answers.open_ended is not 'generate'")
     plan.proposals[q.id] = Proposal(str(shaped.value), drafted.basis, drafted.verified, drafted.note, drafted.scope)
+
+
+def _short_enough(q: Question, text: str, ctx: AnswerContext) -> bool:
+    """answers.fill_short_open_ended_words: the verified draft is at most that many words AND the field itself is short (one line, or a box
+    whose own limit is that small). A big "Tell us about yourself" box stays a proposal however short the draft came out."""
+    most = int(ctx.setting("fill_short_open_ended_words") or 0)
+    if most <= 0 or len(text.split()) > most:
+        return False
+    return q.kind == "text" or word_limit(q, True) <= most
 
 
 def release_answerable(store: Any, ctx: AnswerContext) -> tuple[int, int]:
