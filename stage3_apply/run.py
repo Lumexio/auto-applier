@@ -92,12 +92,20 @@ class PlaywrightSession:
         self._pages_before: list[Any] = []
         self._opened: list[Any] = []                       # tabs the browser reports as newly opened (popups, target=_blank)
         self.settle_ms = 700                               # how long a click's consequences get to land before the page is read again
+        # Called before any click that can move a form forward (click / click_action; ticking a box or picking an option cannot).
+        # Stage 3 points it at the attempt's ``stamp_advanced`` so crash recovery knows a "Continue" or "Review and submit" -- which on
+        # some sites sends the application -- may have been pressed, and never retries such an attempt.
+        self.before_advance: Callable[[], None] | None = None
         self._wire(page)
         if context is not None:
             try:
                 context.on("page", lambda p: self._opened.append(p))
             except Exception:
                 pass
+
+    def _advancing(self) -> None:
+        if self.before_advance is not None:
+            self.before_advance()
 
     def _wire(self, page: Any) -> None:
         """A JS alert/confirm/beforeunload dialog would freeze the page for good, so answer them all."""
@@ -160,6 +168,7 @@ class PlaywrightSession:
 
     def click(self, selector: str) -> None:
         if self.page.locator(selector).count() > 0:
+            self._advancing()
             self._remember_pages()
             self.page.locator(selector).first.click()
 
@@ -342,6 +351,7 @@ class PlaywrightSession:
 
     def click_action(self, action: Any) -> None:
         """Click a button/link the last snapshot tagged, adopting a new tab if the click opened one."""
+        self._advancing()
         self._remember_pages()
         loc = self._frame(getattr(action, "frame", 0)).locator(f'[data-aa-act="{action.id}"]').first
         try:
@@ -815,6 +825,8 @@ def stage3_run(
                 try:
                     if tx_ctx:
                         tx = tx_ctx.__enter__()
+                        tx.record_target(job.get("apply_url") or url)       # crash recovery: where this attempt was going
+                        session.before_advance = tx.stamp_advanced          # ... and whether anything was clicked forward
 
                     job_profile, resume_note = resume_pick.for_job(profile, job) if stage3_cfg.get("resume_per_job", True) else (profile, "")
                     if resume_note:
@@ -881,10 +893,14 @@ def stage3_run(
                             tx.mark("needs_review", ats=handler.name, error="Stopped before submission. Prepared application was not sent.", error_code="stopped")
                         continue
                     submit_attempted = True
+                    if tx:
+                        tx.stamp_submit_click()                     # committed BEFORE the click: a crash from here on may have applied
                     res = handler.submit()
                     if not res.ok:
                         # Nothing was clicked (e.g. the posting sends you to the employer's own site).
                         submit_attempted = False
+                        if tx:
+                            tx.clear_submit_click()
                         print(f"[Stage 3] No automated submit available for {job['title']} ({res.raw.get('status')}). Parked for manual review.")
                         if tx:
                             tx.mark("needs_review", ats=handler.name, error=f"no automated submit: {res.raw.get('status', 'unknown')}")
@@ -892,7 +908,8 @@ def stage3_run(
 
                     outcome, evidence = _resolve_outcome(session, handler, job, res, baseline_url, confirm_timeout)
                     if outcome == "rejected":
-                        # The site refused the submit (visible form errors): nothing was sent, a human has to look.
+                        # The site refused the submit (visible form errors): nothing was sent, a human has to look. The click stamp
+                        # stays: the row leaves in_progress with the mark below, and "refused" is read from the page, so it may be wrong.
                         submit_attempted = False
                         print(f"[Stage 3] The form rejected the submit for {job['title']}: {evidence}")
                         if tx:
@@ -970,6 +987,7 @@ def stage3_run(
                     if tx:
                         tx.mark("unconfirmed" if may_have_submitted else "failed", ats=handler.name, error=str(e))
                 finally:
+                    session.before_advance = None
                     if tx_ctx:
                         try:
                             tx_ctx.__exit__(None, None, None)

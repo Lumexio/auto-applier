@@ -91,13 +91,17 @@ class ApplicationTransaction:
                 error_message = excluded.error_message,
                 attempts = applications.attempts + ?,
                 decision_reason = excluded.decision_reason,
-                decision_screenshot = excluded.decision_screenshot
+                decision_screenshot = excluded.decision_screenshot,
+                clicked_submit_at = CASE WHEN excluded.status = 'in_progress' THEN NULL ELSE applications.clicked_submit_at END,
+                advanced_at = CASE WHEN excluded.status = 'in_progress' THEN NULL ELSE applications.advanced_at END
             """,
             (self.job_id, self.run_id, status, self.mode, ats, ats_id, now, sub_at, fin_at, error_code, error, starts_attempt,
              reason, picture, starts_attempt),
         )
         if status == "submitted":
             self.state._start_lifecycle(self.job_id)
+        if status == "in_progress":
+            self._advanced = False                        # a new attempt: its first forward click is stamped again
         self.state.conn.commit()
 
     def refund_attempt(self) -> None:
@@ -111,6 +115,33 @@ class ApplicationTransaction:
             "UPDATE applications SET checkpoint_step = ? WHERE job_id = ?",
             (step_name, self.job_id),
         )
+        self.state.conn.commit()
+
+    # Crash recovery (StateStore.recover_interrupted) reads these three. Each is committed at once: a process that dies right after
+    # must leave them on disk.
+
+    def record_target(self, url: str) -> None:
+        """Where this attempt is going. Also marks the row as written by a version that stamps the submit click."""
+        self.state.conn.execute("UPDATE applications SET target_url = ? WHERE job_id = ?", (str(url or "")[:2000], self.job_id))
+        self.state.conn.commit()
+
+    def stamp_advanced(self) -> None:
+        """Called before any click that can move the form forward (PlaywrightSession.before_advance). Some sites send the application
+        from a "Continue" or "Review and submit", so after this a crash is never retried. Written once per attempt."""
+        if getattr(self, "_advanced", False):
+            return
+        self.state.conn.execute("UPDATE applications SET advanced_at = ? WHERE job_id = ?", (utc_now(), self.job_id))
+        self.state.conn.commit()
+        self._advanced = True
+
+    def stamp_submit_click(self) -> None:
+        """Called *before* the submit button is pressed: from here on the outcome may be "it went through"."""
+        self.state.conn.execute("UPDATE applications SET clicked_submit_at = ? WHERE job_id = ?", (utc_now(), self.job_id))
+        self.state.conn.commit()
+
+    def clear_submit_click(self) -> None:
+        """The submit turned out not to press anything (no button, or the form refused it): nothing was sent."""
+        self.state.conn.execute("UPDATE applications SET clicked_submit_at = NULL WHERE job_id = ?", (self.job_id,))
         self.state.conn.commit()
 
 
@@ -147,6 +178,10 @@ class StateStore:
         ("applications", "decision_screenshot", "TEXT", None),
         # Where a submitted application stands now (LIFECYCLE_STAGES); its dated history is in lifecycle_events.
         ("applications", "lifecycle", "TEXT", None),
+        # Crash recovery: where the attempt was going, and (committed before the click) that a submit was being attempted.
+        ("applications", "target_url", "TEXT", None),
+        ("applications", "clicked_submit_at", "TEXT", None),
+        ("applications", "advanced_at", "TEXT", None),
     )
 
     def _migrate(self) -> None:
@@ -546,27 +581,41 @@ class StateStore:
         )
         return cur.fetchone() is not None
 
-    def recover_stale_in_progress(self, minutes: int = 10) -> int:
-        """Resolve applications whose process died mid-flight.
+    def recover_interrupted(self, minutes: int = 10) -> dict[str, int]:
+        """Resolve applications whose process died mid-flight (a crash, a killed process, a lost network), never applying twice.
 
-        The outcome of such an attempt is unknown (the form may well have been submitted), so it is
-        parked as ``needs_review`` -- which blocks automatic retries -- instead of being retried.
+        * the submit click was stamped -> ``unconfirmed``: it may have gone through, so it is never retried; reverify.py looks at
+          the posting later and upgrades it to ``submitted`` when the site shows the application;
+        * nothing was clicked forward at all (no ``advanced_at``), and the attempt recorded its target (so it is from a version that
+          stamps clicks) -> nothing can have been sent: ``failed``/``interrupted``, tried again next cycle. The attempt still counts,
+          so a posting that kills the run every time stops after ``max_attempts``;
+        * anything else -> the outcome is unknown (a "Continue" or "Review and submit" may have sent it, or an older version wrote
+          the row): parked as ``needs_review`` for you, never retried.
         """
-        cur = self.conn.execute(
-            """
-            UPDATE applications
-               SET status = 'needs_review',
-                   finished_at = ?,
-                   error_message = 'interrupted: outcome unknown, verify manually'
-             WHERE status = 'in_progress'
-               AND datetime(started_at) < datetime('now', ?)
-            """,
-            (utc_now(), f"-{int(minutes)} minutes"),
-        )
-        if cur.rowcount:
-            self._explain_applications("status = 'needs_review' AND error_message LIKE 'interrupted:%'")
+        now, older = utc_now(), f"-{int(minutes)} minutes"
+        stale = "status = 'in_progress' AND datetime(started_at) < datetime('now', ?)"
+        ids = [r["job_id"] for r in self.conn.execute(f"SELECT job_id FROM applications WHERE {stale}", (older,))]
+        unconfirmed = self.conn.execute(
+            f"""UPDATE applications SET status = 'unconfirmed', finished_at = ?,
+                       error_message = 'interrupted after the submit click: outcome unknown; looked at again before anything is retried'
+                 WHERE {stale} AND clicked_submit_at IS NOT NULL""", (now, older)).rowcount
+        requeued = self.conn.execute(
+            f"""UPDATE applications SET status = 'failed', error_code = 'interrupted', finished_at = ?,
+                       error_message = 'interrupted before the submit click' || COALESCE(' (last step: ' || checkpoint_step || ')', '')
+                                       || '; tried again next cycle'
+                 WHERE {stale} AND clicked_submit_at IS NULL AND advanced_at IS NULL AND target_url IS NOT NULL""", (now, older)).rowcount
+        parked = self.conn.execute(
+            f"""UPDATE applications SET status = 'needs_review', finished_at = ?, error_message = 'interrupted: outcome unknown, verify manually'
+                 WHERE {stale}""", (now, older)).rowcount
+        if ids:
+            marks = ",".join("?" for _ in ids)
+            self._explain_applications(f"job_id IN ({marks})", tuple(ids))
         self.conn.commit()
-        return cur.rowcount
+        return {"unconfirmed": unconfirmed, "requeued": requeued, "parked": parked}
+
+    def recover_stale_in_progress(self, minutes: int = 10) -> int:
+        """How many interrupted applications ``recover_interrupted`` resolved (kept for callers that only want the number)."""
+        return sum(self.recover_interrupted(minutes).values())
 
     # ---- Applications -------------------------------------------------------
 

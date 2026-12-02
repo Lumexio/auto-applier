@@ -87,6 +87,8 @@ def explain(status: str | None, error_code: str | None = None, error_message: st
     if status == "duplicate":
         return "Already applied"
     if status == "failed":
+        if code == "interrupted":
+            return "Interrupted before submitting — tried again next cycle"
         return f"Failed: {_short(message)}" if message else "Failed"
 
     if status == "skipped":

@@ -263,12 +263,17 @@ class Daemon:
         print(f"=======================================================")
 
         try:
-            # An application left in_progress by a dead process has an unknown outcome (it may have
-            # been submitted). Park it for manual review; never retry it automatically.
+            # An application left in_progress by a dead process (crash, kill, lost network): after its submit click it may have gone
+            # through, so it becomes unconfirmed and is only ever looked at again (reverify), never resent; before the click nothing
+            # was sent, so it is tried again; one written by an older version (outcome unknown) is parked for you.
             stale_minutes = self.config.get("stage3", {}).get("in_progress_stale_minutes", 10)
-            parked = self.state.recover_stale_in_progress(stale_minutes)
-            if parked:
-                print(f"[Daemon] Parked {parked} interrupted application(s) as needs_review (outcome unknown, verify manually).")
+            recovered = self.state.recover_interrupted(stale_minutes)
+            if recovered["unconfirmed"]:
+                print(f"[Daemon] {recovered['unconfirmed']} application(s) were cut off after the submit click: unconfirmed, looked at again, never resent.")
+            if recovered["requeued"]:
+                print(f"[Daemon] {recovered['requeued']} application(s) were cut off before submitting: tried again this cycle if still listed.")
+            if recovered["parked"]:
+                print(f"[Daemon] Parked {recovered['parked']} interrupted application(s) as needs_review (outcome unknown, verify manually).")
 
             # Stage 1: Ingestion
             raw_jobs: list[dict[str, Any]] = []

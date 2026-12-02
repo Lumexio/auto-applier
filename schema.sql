@@ -105,6 +105,9 @@ CREATE TABLE IF NOT EXISTS applications (
     decision_reason   TEXT,               -- plain-language outcome (decisions.explain): "Waiting for login", "Application confirmed"
     decision_screenshot TEXT,             -- picture taken during this attempt, e.g. applications/<job>/failure.png
     lifecycle         TEXT,               -- after a confirmed submit: submitted | replied | interview | rejected | offer
+    target_url        TEXT,               -- where the attempt was going (crash recovery)
+    clicked_submit_at TEXT,               -- committed just before the submit click: set = it may have gone through
+    advanced_at       TEXT,               -- committed before the first click that can move the form forward: set = never retried after a crash
     UNIQUE(job_id)
 );
 
