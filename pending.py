@@ -94,7 +94,7 @@ def plural(n: int, one: str, many: str | None = None) -> str:
 
 
 def render(snap: data.Snapshot, parked: list[data.ParkedRow], color: bool = False, width: int = 100, now: datetime | None = None,
-           outreach: list[data.OutreachRow] | None = None) -> str:
+           outreach: list[data.OutreachRow] | None = None, digest_line: str = "") -> str:
     s = Style(color)
     now = now or datetime.now().astimezone()
     width = max(50, width)
@@ -141,6 +141,8 @@ def render(snap: data.Snapshot, parked: list[data.ParkedRow], color: bool = Fals
         line(f"ollama  {s.good('up')} ({loaded})")
     cap_note = f"{snap.cap_used}/{snap.cap_limit} of the daily cap used" if snap.cap_limit else "no daily cap"
     line(f"today   {snap.today.get('submitted', 0)} submitted  ·  {cap_note}")
+    if digest_line:
+        line(s.dim(digest_line))
 
     questions = snap.pending
     disputed = [v for v in snap.vetoes if v.where == "disputed"]
@@ -220,6 +222,23 @@ def render(snap: data.Snapshot, parked: list[data.ParkedRow], color: bool = Fals
     return "\n".join(out)
 
 
+def _digest_line(root: Path) -> str:
+    """The last 24 hours in one line (digest.py), or nothing when the database cannot be read. Read-only."""
+    try:
+        import digest
+
+        db = root / str((data.load_config(root).get("daemon") or {}).get("state_db", "state.db"))
+        if not db.is_file():
+            return ""
+        conn = digest.open_read_only(db)
+        try:
+            return digest.summary_line(digest.build(conn))
+        finally:
+            conn.close()
+    except Exception:                                                    # a briefing must never fail over its summary line
+        return ""
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="What is waiting for you (read-only).")
     ap.add_argument("--watch", type=int, default=0, metavar="SECONDS", help="redraw every SECONDS until Ctrl+C")
@@ -236,7 +255,8 @@ def main(argv: list[str] | None = None) -> int:
     def once() -> str:
         width = shutil.get_terminal_size((100, 30)).columns - 1
         snap = data.snapshot(args.root)
-        return render(snap, data.parked_for_you(args.root), color=color, width=width, outreach=data.outreach_waiting(args.root))
+        return render(snap, data.parked_for_you(args.root), color=color, width=width, outreach=data.outreach_waiting(args.root),
+                      digest_line=_digest_line(Path(args.root)))
 
     if not args.watch:
         print(once())

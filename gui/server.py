@@ -140,6 +140,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(desk.sites())
             if url.path == "/api/answers":
                 return self._json(desk.answers())
+            if url.path == "/api/digest":
+                return self._json(desk.digest((query.get("days") or ["1"])[0]))
             if url.path == "/api/job":
                 return self._json(desk.job((query.get("id") or [""])[0]))
             if url.path == "/file":

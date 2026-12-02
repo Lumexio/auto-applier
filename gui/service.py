@@ -16,6 +16,7 @@ import sqlite3
 from pathlib import Path
 from typing import Any, Iterator
 
+import digest as digest_report
 import fit_review
 import outreach_queue
 from decisions import LIFECYCLE_STAGES, explain
@@ -410,6 +411,20 @@ class Desk:
             return None
         return {key: _clip(saved.get(key), limit) for key, limit in
                 (("kind", 20), ("error", 300), ("url", 300), ("page_type", 30), ("title", 120), ("text", 1200), ("saved_at", 30))}
+
+    def digest(self, days: Any) -> dict[str, Any]:
+        """The daily digest (digest.py) for the last ``days`` days (1..365), read-only, with its text form for the panel."""
+        try:
+            n = int(str(days))
+        except ValueError:
+            n = 0
+        if not 1 <= n <= digest_report.MAX_DAYS:
+            raise ActionError(f"Choose between 1 and {digest_report.MAX_DAYS} days.")
+        with self.reader() as s:
+            if s is None:
+                raise ActionError("There is no database yet: the daemon has never run in this folder.")
+            d = digest_report.build(s.conn, days=n)
+        return {**d, "text": digest_report.format_text(d)}
 
     def file(self, job_id: str, name: str) -> Path | None:
         """The picture ``name`` of a job's folder, or None. Only the two kinds of file in ``_FILE_NAME``, only inside the job's folder."""

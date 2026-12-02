@@ -531,7 +531,7 @@ function activityTab() {
     ["Skipped", "", rows.filter(r => ["skipped", "duplicate"].includes(r.status))],
     ["Queued or running", "", rows.filter(r => ["pending", "in_progress"].includes(r.status))],
   ];
-  const out = [h("h2", {}, "Activity by outcome"), h("p", { class: "hint" }, "The latest status of each shortlisted job, grouped by result. Open Details for its history.")];
+  const out = [digestPanel(), h("h2", {}, "Activity by outcome"), h("p", { class: "hint" }, "The latest status of each shortlisted job, grouped by result. Open Details for its history.")];
   for (const [title, tone, jobs] of groups) {
     out.push(h("details", { open: jobs.length > 0 }, h("summary", { class: "title" }, `${title} (${jobs.length})`),
       h("div", { class: "card", style: "margin-top:10px" }, jobs.length ? jobs.map(a => h("div", { class: "row", style: "padding:8px 0" },
@@ -541,6 +541,28 @@ function activityTab() {
   }
   out.push(h("details", {}, h("summary", {}, "Technical log"), h("pre", {}, (o.log || []).join("\n") || "No log yet.")));
   return out;
+}
+
+// The daily digest (digest.py): what was submitted, what was blocked and why, what happened after applying, and what needs you.
+// Loaded on its own (it is not part of the regular refresh) and kept per window, so switching 1 / 7 / 30 days is instant after the first time.
+const digestCache = {};
+let digestDays = 1;
+function digestPanel() {
+  const body = h("div", { class: "card", style: "margin-top:10px" }, "Loading the digest…");
+  const fill = async (force) => {
+    const days = digestDays;                                   // a click on another window while this one loads must not mix them up
+    try {
+      const cached = digestCache[days];
+      if (!cached || (force && Date.now() - cached.at > 60000)) digestCache[days] = { at: Date.now(), d: await get("/api/digest?days=" + days) };
+      if (days === digestDays) body.replaceChildren(h("pre", { style: "white-space:pre-wrap;margin:0" }, digestCache[days].d.text));
+    } catch (e) { if (days === digestDays) body.replaceChildren(h("p", { class: "hint" }, "Could not load the digest: " + e.message)); }
+  };
+  const choices = [[1, "Last 24 hours"], [7, "Last 7 days"], [30, "Last 30 days"]].map(([n, label]) =>
+    btn(label, () => { digestDays = n; body.replaceChildren("Loading the digest…"); fill(false); }, n === digestDays ? "primary" : ""));
+  fill(true);
+  return h("div", {}, h("h2", {}, "Digest"),
+    h("p", { class: "hint" }, "The same report as python digest.py: submitted, blocked or skipped (and why), after you applied, and what needs you."),
+    h("div", { class: "actions" }, choices), body);
 }
 
 // ---------------------------------------------------------------- job details
