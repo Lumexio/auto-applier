@@ -190,7 +190,13 @@ class BaseHandler(abc.ABC):
 
         agent = AgentHandler(self.session, timeout_s=self.timeout_s)
         agent.solver, agent.agent_cfg, agent.llm_cfg, agent.trace_dir = self.solver, self.agent_cfg, self.llm_cfg, self.trace_dir
+        agent.path_store = getattr(self, "path_store", None)
         return agent
+
+    def walked_path(self) -> tuple[str, list[dict[str, str]]] | None:
+        """The agent's walk when it finished this application (path_memory.py); a script's own fixed steps are not stored."""
+        delegate = getattr(self, "_delegate", None)
+        return delegate.walked_path() if delegate is not None and hasattr(delegate, "walked_path") else None
 
     def _delegate_external(self, profile: dict[str, Any], job: dict[str, Any], apply_selectors: tuple[str, ...]) -> bool:
         """Click the "apply on the employer's site" control, follow it (often into a new tab) and let the agent finish there."""

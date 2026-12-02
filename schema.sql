@@ -123,6 +123,17 @@ CREATE TABLE IF NOT EXISTS lifecycle_events (
 );
 CREATE INDEX IF NOT EXISTS idx_lifecycle_job ON lifecycle_events(job_id, occurred_at);
 
+-- Reusable application paths (path_memory.py): the steps that led to a CONFIRMED submission on one ATS/employer, replayed first next
+-- time. Plain steps only ({"do": "fill"} / {"do": "click", "category", "label"}): never a submit, a selector or page-supplied code.
+CREATE TABLE IF NOT EXISTS site_paths (
+    signature         TEXT PRIMARY KEY,   -- "<ATS fingerprint or host>|<employer>"
+    steps             TEXT NOT NULL,      -- JSON list of steps
+    success_count     INTEGER NOT NULL DEFAULT 1,
+    drift_count       INTEGER NOT NULL DEFAULT 0,
+    last_verified_at  TEXT NOT NULL,
+    updated_at        TEXT NOT NULL
+);
+
 -- Postings stage 2 dropped before they were queued, and why ("Salary below minimum", "Location ineligible"). One row per posting,
 -- forgotten after 30 days unseen (StateStore.log_stage2_drop).
 CREATE TABLE IF NOT EXISTS stage2_drops (

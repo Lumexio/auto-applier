@@ -566,6 +566,21 @@ def _hold_for_probation(
         print(f"[Probation] '{site_key}' is now trusted; {released} parked job(s) released and will be queued again.")
 
 
+def _remember_path(state: Any, handler: Any, outcome: str) -> None:
+    """After a CONFIRMED submission, keep the agent's walk so the next application on that site replays it (path_memory.py). An
+    unconfirmed, rejected or failed attempt never changes a stored path. Never raises."""
+    if outcome != "submitted" or state is None or not hasattr(handler, "walked_path"):
+        return
+    try:
+        walked = handler.walked_path()
+        if walked:
+            import path_memory
+
+            path_memory.save(state, *walked)
+    except Exception as e:
+        print(f"[Stage 3] Could not remember the application path ({type(e).__name__}: {e}).")
+
+
 def _save_failure_evidence(session: Any, app_dir: Path, kind: str, error: BaseException) -> None:
     """Keep what the page looked like when the application went wrong (failure.png and failure.json), so the failure can be judged
     without reproducing it: a CAPTCHA that was not one, a "closed" posting that is open, a sign-in wall. Never raises: the failure
@@ -802,6 +817,8 @@ def stage3_run(
                     handler_cls = FallbackHandler               # agent switched off: unknown sites are refused, not guessed at
                 handler = handler_cls(session)
                 handler.agent_cfg, handler.llm_cfg = agent_cfg, llm_cfg
+                # Reusable paths (path_memory.py): saved only after a confirmed submit; a dry run writes nothing, drift counts included.
+                handler.path_store = None if is_dry_run else state
 
                 app_dir = Path("applications") / _safe_dirname(job_id)
                 app_dir.mkdir(parents=True, exist_ok=True)
@@ -923,6 +940,7 @@ def stage3_run(
                     limiter.record(url, job_id)
                     if outcome == "submitted" and state:
                         state.record_site_submission(site_key)         # proof that this kind of site works end to end
+                    _remember_path(state, handler, outcome)
                     if outcome == "submitted":  # never tell a recruiter "I applied" for an unconfirmed attempt
                         _handle_recruiter_outreach(session, job, profile, state, job_id, app_dir, cfg, is_dry_run=False)
 

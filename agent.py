@@ -114,8 +114,15 @@ class ApplyAgent:
         llm_cfg: dict[str, Any] | None = None,
         trace_dir: Path | None = None,
         clock: Callable[[], float] = time.monotonic,
+        path: list[dict[str, str]] | None = None,
     ) -> None:
         self.session, self.profile, self.job, self.solve = session, profile, job, solve
+        # Reusable path (path_memory.py): steps that worked here before, replayed first; the first that no longer matches is "drift".
+        self._path: list[dict[str, str]] = [dict(s) for s in (path or []) if isinstance(s, dict)]
+        self.walked: list[dict[str, str]] = []             # the steps this walk took (stored by stage 3 only after a confirmed submit)
+        self._pending_step: tuple[str, dict[str, str]] | None = None   # (page it was clicked on, step) until the next page is seen
+        self.drifted = False
+        self.drift_detail = ""
         self.cfg = {**DEFAULT_AGENT_CFG, **(cfg or {})}
         self.llm_cfg = llm_cfg or {}
         self.trace_dir = trace_dir
@@ -172,6 +179,10 @@ class ApplyAgent:
             self._fence(snap)
             self._check_step_was_accepted(snap)
             sig = snap.signature()
+            if self._pending_step is not None:                         # the last click moved on to another page: it belongs to the path
+                if sig != self._pending_step[0]:
+                    self.walked.append(self._pending_step[1])
+                self._pending_step = None
             if self._forward_clicks[sig] > retries:                     # clicked forward 1 + retries times and the same page came back
                 step = snap.title or (snap.questions[0].label if snap.questions else "") or "this page"
                 raise AgentStop("budget", f'Stopped: the step "{step[:60]}" did not go through after {self._forward_clicks[sig]} tries '
@@ -180,7 +191,7 @@ class ApplyAgent:
             if self._visits[sig] > 4:
                 raise AgentStop("stuck", "the same page keeps coming back; the flow is going in circles")
 
-            decision = self._decide(snap, sig)
+            decision = self._replay(snap, sig) or self._decide(snap, sig)
             self._record(snap, decision)
             if decision.kind == "stop":
                 raise AgentStop(decision.stop_kind, decision.why, snap.errors if decision.stop_kind == "needs_input" else None)
@@ -194,8 +205,54 @@ class ApplyAgent:
                     return AgentRun(True, decision.action, self.step, snap)
             if decision.kind == "fill":
                 self._fill(snap, sig)
+                if not self.walked or self.walked[-1] != {"do": "fill"}:
+                    self.walked.append({"do": "fill"})
             else:
                 self._click(snap, sig, decision.action)
+                if decision.action.category not in ("cookie_reject", "cookie_accept"):     # a banner may not be there next time
+                    # kept only once the next page shows it moved on (a click that bounced back is not part of the path)
+                    self._pending_step = (sig, {"do": "click", "category": decision.action.category, "label": decision.action.label})
+
+    # ------------------------------------------------------------------ replaying a stored path
+
+    def _replay(self, snap: PageSnapshot, sig: str) -> Decision | None:
+        """The next step of the stored path when this page still offers it; None to decide normally. Never a submit (stored paths
+        hold none, and readiness is always decided by the policy), and never on a page the policy must stop on or clean up first."""
+        if not self._path:
+            return None
+        if snap.page_type not in ("form", "job_page", "unknown"):
+            return None                                    # CAPTCHA, sign-in, closed, verification ...: the policy stops there
+        if any(a.category == "cookie_reject" and not self._tried_before(sig, a) for a in snap.actions):
+            return None                                    # the cookie banner first, as always
+        step = self._path[0]
+        needs = any(not q.value for q in snap.questions) or any(not f.has_file for f in snap.files) or bool(self._upload_buttons(snap))
+        if step.get("do") == "fill":
+            self._path.pop(0)
+            if needs and self._fills[sig] < 2:
+                return Decision("fill", why="replaying the saved path", source="path")
+            return self._replay(snap, sig)                 # already filled in this time: on to the next stored step
+        # A click is replayed only where the policy itself would press a forward button: after filling in, and never past a visible
+        # submit (the policy is "ready" there; on some sites "Continue" / "Review and submit" already send the application).
+        if needs and self._fills[sig] < 2:
+            return None
+        if any(a.category == "submit" and self._action_allowed(a) for a in snap.actions):
+            return None
+        category, label = str(step.get("category") or ""), str(step.get("label") or "").strip().lower()
+        on_form = bool(snap.questions or snap.files)
+        matches: dict[tuple[str, str], Action] = {}
+        if not (category == "other" and on_form):          # an unknown button beside form fields might be the submit: never replayed
+            for a in snap.actions:
+                if (a.category, a.label.strip().lower()) == (category, label) and a.category != "submit" and self._action_allowed(a) \
+                        and not self._tried_before(sig, a):
+                    matches.setdefault((a.label.strip().lower(), a.href), a)
+        if len(matches) == 1:                              # exactly one: two "Apply" links (one per role) are never guessed between
+            self._path.pop(0)
+            return Decision("click", next(iter(matches.values())), "replaying the saved path", source="path")
+        self.drifted = True
+        found = "is no longer there" if not matches else f"matches {len(matches)} buttons"
+        self.drift_detail = f'expected "{step.get("label")}" ({category}) on "{(snap.title or snap.url)[:80]}", which {found}'
+        self._path = []                                    # the site changed: the bounded agent carries on from this page
+        return None
 
     # ------------------------------------------------------------------ deciding
 
