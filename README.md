@@ -332,7 +332,7 @@ To start completely fresh, stop the daemon and delete `state.db*`. This also for
 | `config.yaml`, `config_loader.py` | The shared defaults, and the loader that merges your own `config.local.yaml` (never committed) over them |
 | `resume_facts.py`, `source.py`, `doc_text.py` | Reads the resumes in `me/` (Markdown, HTML, Word, PDF) and computes years per technology, degrees, GPA and employer counts with provenance; the command to sync / show / check them |
 | `pending.py`, `desk.ps1` | The "what is waiting for you" screen, and the Windows Terminal layout that shows it with the dashboard and the daemon log |
-| `langflow_components.py`, `run_langflow.py`, `auto_applier_flow.json` | Optional visual pipeline |
+| `langflow_components.py`, `flow_helpers.py`, `run_langflow.py`, `auto_applier_flow.json` | Optional visual pipeline: every step of a cycle and every tool, in Langflow |
 | `outreach.py`, `outreach_queue.py` | Finding the recruiter and sending a note (disabled by default); the queue that holds every note until you approve it |
 | `bot_browser.py` | Opens the bot's own browser for the work that follows a cycle (second looks, approved messages) |
 | `import_profile.py`, `backfill_history.py` | Cookie import from your Firefox profile; a one-off repair of application history, kept for reference |

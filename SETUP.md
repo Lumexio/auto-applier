@@ -673,8 +673,14 @@ Invoke-RestMethod http://127.0.0.1:8000/api/status -Headers @{ Authorization = "
 python run_langflow.py run --port 7860
 ```
 
-Open <http://localhost:7860> and import `auto_applier_flow.json` for a visual Profile → Scraper → Filter → Applier →
-Metrics pipeline built from this project's components. The Applier component defaults to dry run.
+Open <http://localhost:7860> and import `auto_applier_flow.json` (regenerate it with `python langflow_components.py`). It
+lays out one daemon cycle, step by step: Interrupted Applications (crash recovery) → Job Discovery (your configured boards)
+→ Filter & Priority Ranker → Auto Applier → Second Look, next to Candidate Profile and Fact Sheet & Answers. After it come
+the tools: Waiting for Login, Needs You, Recruiter Outreach Queue, After You Applied (the tracker), Daily Digest, Reusable
+Paths and Application Metrics. Every node calls the same code as the daemon, with your config (`config.yaml` +
+`config.local.yaml`), so dry run, probation, the fit gate and the agent's limits all apply. The Auto Applier defaults to dry
+run, and the nodes that open the bot's browser (non-API boards, the Auto Applier, Second Look's "Run now") refuse while the
+daemon runs, because both would use the same browser profile.
 
 The components import this project's modules, so Langflow must be able to find the folder. Start it from the project
 folder (the default), or set `AUTO_APPLIER_HOME` to the project's path first.

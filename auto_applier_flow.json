@@ -1,6 +1,6 @@
 {
   "name": "Auto Job Applier Flow",
-  "description": "Visual pipeline for scraping, filtering, and applying to jobs with pre-authenticated Firefox sessions.",
+  "description": "One daemon cycle, step by step (recover, discover, filter & rank, apply, second look), and the tools around it (facts and answers, sign-in waits, what needs you, outreach queue, tracker, digest, saved paths, metrics). Uses your config; the applier defaults to dry run; browser steps refuse while the daemon runs.",
   "data": {
     "nodes": [
       {
@@ -15,7 +15,7 @@
                 "list": false,
                 "show": true,
                 "multiline": true,
-                "value": "from __future__ import annotations\nimport json\nimport os\nimport sys\nfrom pathlib import Path\nfrom typing import Any\n\n# Ensure auto-applier directory is present in sys.path when executed in Langflow sandbox\nfor _p in [Path.cwd(), Path(os.environ.get(\"AUTO_APPLIER_HOME\", \".\"))]:\n    if str(_p) not in sys.path:\n        sys.path.insert(0, str(_p))\n\nfrom langflow.custom import Component\nfrom langflow.io import Output, StrInput, BoolInput, DataInput, FloatInput, DropdownInput\nfrom langflow.schema import Data\n\nfrom profile_gen import parse_resume_to_profile\nfrom scraper import fetch_browser_jobs, fetch_greenhouse_jobs, fetch_lever_jobs\nfrom stage2_filter.rank import stage2_run\nfrom stage3_apply.run import stage3_run\nfrom state import StateStore\nfrom outreach import craft_outreach_message, extract_recruiter_from_job_page, send_recruiter_outreach\n\nclass CandidateProfileComponent(Component):\n    \"\"\"Langflow Component to load, inspect, and update the applicant's profile.\"\"\"\n\n    display_name = \"Candidate Profile\"\n    description = \"Loads and manages applicant profile from resume source of truth.\"\n    name = \"CandidateProfileComponent\"\n\n    inputs = [\n        BoolInput(name=\"reload_from_resume\", display_name=\"Reload from Resume\", value=False)\n    ]\n    outputs = [\n        Output(name=\"profile\", display_name=\"Profile Data\", method=\"build_profile\")\n    ]\n\n    def build_profile(self) -> Data:\n        prof_file = Path(\"profile.json\")\n        if getattr(self, \"reload_from_resume\", False) or not prof_file.is_file():\n            prof = parse_resume_to_profile()\n            prof_file.write_text(json.dumps(prof, indent=2), encoding=\"utf-8\")\n        else:\n            prof = json.loads(prof_file.read_text(encoding=\"utf-8\"))\n        return Data(data=prof)\n\n    def build(self, reload_from_resume: bool = False) -> dict[str, Any]:\n        self.reload_from_resume = reload_from_resume\n        res = self.build_profile()\n        return res.data if hasattr(res, \"data\") else res\n",
+                "value": "from __future__ import annotations\nimport copy\nimport json\nimport os\nimport sys\nfrom dataclasses import asdict\nfrom pathlib import Path\nfrom typing import Any\n\n# The project's modules must be importable inside Langflow: start it from the project folder or set AUTO_APPLIER_HOME.\nfor _p in [Path.cwd(), Path(os.environ.get(\"AUTO_APPLIER_HOME\", \".\"))]:\n    if str(_p) not in sys.path:\n        sys.path.insert(0, str(_p))\n\nfrom langflow.custom import Component\nfrom langflow.io import BoolInput, DataInput, DropdownInput, IntInput, Output, StrInput\nfrom langflow.schema import Data\n\nfrom flow_helpers import DAEMON_RUNNING, browser_lock, jobs_of, open_store, outcomes, payload, profile_of, project_config, project_root, state_db_path\n\nclass CandidateProfileComponent(Component):\n    \"\"\"profile.json: name, contact, skills, salary floor, mode. Generated from your r\u00e9sum\u00e9s (me/) when missing.\"\"\"\n\n    display_name = \"Candidate Profile\"\n    description = \"Loads profile.json (generated from your r\u00e9sum\u00e9s in me/ when missing or when Reload is on).\"\n    name = \"CandidateProfileComponent\"\n    icon = \"User\"\n\n    inputs = [BoolInput(name=\"reload_from_resume\", display_name=\"Reload from Resume\", value=False)]\n    outputs = [Output(name=\"profile\", display_name=\"Profile Data\", method=\"build_profile\")]\n\n    def build_profile(self) -> Data:\n        path = project_root() / \"profile.json\"\n        if getattr(self, \"reload_from_resume\", False) or not path.is_file():\n            from profile_gen import parse_resume_to_profile\n\n            prof = parse_resume_to_profile()\n            path.write_text(json.dumps(prof, indent=2), encoding=\"utf-8\")\n        else:\n            prof = json.loads(path.read_text(encoding=\"utf-8\"))\n        return Data(data=prof)\n\n    def build(self, reload_from_resume: bool = False) -> dict[str, Any]:\n        self.reload_from_resume = reload_from_resume\n        return payload(self.build_profile())\n",
                 "fileTypes": [],
                 "file_path": "",
                 "password": false,
@@ -49,7 +49,8 @@
                 "_input_type": "BoolInput"
               }
             },
-            "description": "Loads and manages applicant profile from resume source of truth.",
+            "description": "Loads profile.json (generated from your r\u00e9sum\u00e9s in me/ when missing or when Reload is on).",
+            "icon": "User",
             "base_classes": [
               "JSON"
             ],
@@ -84,19 +85,18 @@
             "legacy": false,
             "edited": false,
             "metadata": {},
-            "tool_mode": false,
-            "icon": "User"
+            "tool_mode": false
           },
           "type": "CandidateProfileComponent",
           "id": "CandidateProfile_1",
           "display_name": "Candidate Profile",
-          "description": "Loads and manages applicant profile from resume source of truth."
+          "description": "Loads profile.json (generated from your r\u00e9sum\u00e9s in me/ when missing or when Reload is on)."
         },
         "id": "CandidateProfile_1",
         "type": "genericNode",
         "position": {
-          "x": 100,
-          "y": 200
+          "x": 0,
+          "y": 0
         }
       },
       {
@@ -104,57 +104,6 @@
           "node": {
             "template": {
               "_type": "Component",
-              "ats_type": {
-                "tool_mode": false,
-                "trace_as_metadata": true,
-                "options": [
-                  "greenhouse",
-                  "lever",
-                  "browser"
-                ],
-                "options_metadata": [],
-                "combobox": false,
-                "dialog_inputs": {},
-                "toggle": false,
-                "override_skip": false,
-                "required": false,
-                "placeholder": "",
-                "show": true,
-                "name": "ats_type",
-                "value": "greenhouse",
-                "display_name": "ATS Type",
-                "advanced": false,
-                "api_editable": false,
-                "dynamic": false,
-                "info": "",
-                "title_case": false,
-                "track_in_telemetry": true,
-                "external_options": {},
-                "type": "str",
-                "_input_type": "DropdownInput"
-              },
-              "board_token": {
-                "tool_mode": false,
-                "trace_as_metadata": true,
-                "load_from_db": false,
-                "list": false,
-                "list_add_label": "Add More",
-                "override_skip": false,
-                "required": false,
-                "placeholder": "",
-                "show": true,
-                "name": "board_token",
-                "value": "stripe",
-                "display_name": "Board Token or URL",
-                "advanced": false,
-                "api_editable": false,
-                "dynamic": false,
-                "info": "",
-                "title_case": false,
-                "track_in_telemetry": false,
-                "type": "str",
-                "_input_type": "StrInput"
-              },
               "code": {
                 "type": "code",
                 "required": true,
@@ -162,7 +111,7 @@
                 "list": false,
                 "show": true,
                 "multiline": true,
-                "value": "from __future__ import annotations\nimport json\nimport os\nimport sys\nfrom pathlib import Path\nfrom typing import Any\n\n# Ensure auto-applier directory is present in sys.path when executed in Langflow sandbox\nfor _p in [Path.cwd(), Path(os.environ.get(\"AUTO_APPLIER_HOME\", \".\"))]:\n    if str(_p) not in sys.path:\n        sys.path.insert(0, str(_p))\n\nfrom langflow.custom import Component\nfrom langflow.io import Output, StrInput, BoolInput, DataInput, FloatInput, DropdownInput\nfrom langflow.schema import Data\n\nfrom profile_gen import parse_resume_to_profile\nfrom scraper import fetch_browser_jobs, fetch_greenhouse_jobs, fetch_lever_jobs\nfrom stage2_filter.rank import stage2_run\nfrom stage3_apply.run import stage3_run\nfrom state import StateStore\nfrom outreach import craft_outreach_message, extract_recruiter_from_job_page, send_recruiter_outreach\n\nclass JobScraperComponent(Component):\n    \"\"\"Langflow Component to scrape job listings from ATS endpoints.\"\"\"\n\n    display_name = \"Job Scraper\"\n    description = \"Ingests job postings from Greenhouse or Lever ATS boards.\"\n    name = \"JobScraperComponent\"\n\n    inputs = [\n        StrInput(name=\"board_token\", display_name=\"Board Token or URL\", value=\"stripe\"),\n        DropdownInput(\n            name=\"ats_type\",\n            display_name=\"ATS Type\",\n            options=[\"greenhouse\", \"lever\", \"browser\"],\n            value=\"greenhouse\",\n        ),\n    ]\n    outputs = [\n        Output(name=\"jobs\", display_name=\"Scraped Jobs\", method=\"scrape_jobs\")\n    ]\n\n    def scrape_jobs(self) -> Data:\n        board = getattr(self, \"board_token\", \"stripe\")\n        ats = (getattr(self, \"ats_type\", None) or \"greenhouse\").lower()\n        if \"greenhouse\" in ats and not board.startswith(\"http\"):\n            jobs = fetch_greenhouse_jobs(board)\n        elif \"lever\" in ats and not board.startswith(\"http\"):\n            jobs = fetch_lever_jobs(board)\n        else:\n            jobs = fetch_browser_jobs(board)\n        print(f\"[Langflow] Scraped {len(jobs)} postings from {board} ({ats}).\")\n        return Data(data={\"jobs\": jobs, \"count\": len(jobs)})\n\n    def build(self, board_token: str = \"stripe\", ats_type: str = \"greenhouse\") -> list[dict[str, Any]]:\n        self.board_token = board_token\n        self.ats_type = ats_type\n        res = self.scrape_jobs()\n        data = res.data if hasattr(res, \"data\") else res\n        return data.get(\"jobs\", [])\n",
+                "value": "from __future__ import annotations\nimport copy\nimport json\nimport os\nimport sys\nfrom dataclasses import asdict\nfrom pathlib import Path\nfrom typing import Any\n\n# The project's modules must be importable inside Langflow: start it from the project folder or set AUTO_APPLIER_HOME.\nfor _p in [Path.cwd(), Path(os.environ.get(\"AUTO_APPLIER_HOME\", \".\"))]:\n    if str(_p) not in sys.path:\n        sys.path.insert(0, str(_p))\n\nfrom langflow.custom import Component\nfrom langflow.io import BoolInput, DataInput, DropdownInput, IntInput, Output, StrInput\nfrom langflow.schema import Data\n\nfrom flow_helpers import DAEMON_RUNNING, browser_lock, jobs_of, open_store, outcomes, payload, profile_of, project_config, project_root, state_db_path\n\nclass FactSheetComponent(Component):\n    \"\"\"What the bot may say about you: facts.yaml, the answers you saved, and the questions waiting for an answer.\"\"\"\n\n    display_name = \"Fact Sheet & Answers\"\n    description = \"facts.yaml (the only source of answers), your saved answers, and the form questions still waiting for you.\"\n    name = \"FactSheetComponent\"\n    icon = \"BookOpen\"\n\n    inputs = []\n    outputs = [Output(name=\"fact_sheet\", display_name=\"Fact Sheet\", method=\"fact_sheet\")]\n\n    def fact_sheet(self) -> Data:\n        from facts import load_facts\n\n        cfg = project_config()\n        facts_path = project_root() / str((cfg.get(\"paths\") or {}).get(\"facts\", \"facts.yaml\"))\n        try:\n            facts = load_facts(facts_path) if facts_path.is_file() else {}\n        except Exception as e:                                      # a broken facts.yaml is reported, not raised\n            facts = {\"_error\": f\"{type(e).__name__}: {e}\"}\n        with open_store(cfg) as store:\n            answers = store.list_answers()\n            pending = store.list_pending()\n        questions = sorted({str(p.get(\"question_text\") or \"\") for p in pending if p.get(\"question_text\")})\n        return Data(data={\n            \"facts_file\": str(facts_path), \"sections\": sorted(k for k in facts if not str(k).startswith(\"_\")),\n            \"error\": facts.get(\"_error\", \"\"), \"saved_answers\": len(answers), \"open_questions\": questions[:30],\n            \"commands\": [\"python answers.py pending\", 'python answers.py set \"<question>\" \"<answer>\" --requeue'],\n        })\n\n    def build(self) -> dict[str, Any]:\n        return _run(self, \"fact_sheet\")\n",
                 "fileTypes": [],
                 "file_path": "",
                 "password": false,
@@ -175,11 +124,233 @@
                 "title_case": false
               }
             },
-            "description": "Ingests job postings from Greenhouse or Lever ATS boards.",
+            "description": "facts.yaml (the only source of answers), your saved answers, and the form questions still waiting for you.",
+            "icon": "BookOpen",
             "base_classes": [
               "JSON"
             ],
-            "display_name": "Job Scraper",
+            "display_name": "Fact Sheet & Answers",
+            "documentation": "",
+            "minimized": false,
+            "custom_fields": {},
+            "output_types": [],
+            "pinned": false,
+            "conditional_paths": [],
+            "frozen": false,
+            "outputs": [
+              {
+                "types": [
+                  "JSON"
+                ],
+                "selected": "JSON",
+                "name": "fact_sheet",
+                "display_name": "Fact Sheet",
+                "method": "fact_sheet",
+                "value": "__UNDEFINED__",
+                "cache": true,
+                "allows_loop": false,
+                "group_outputs": false,
+                "tool_mode": true
+              }
+            ],
+            "field_order": [],
+            "beta": false,
+            "legacy": false,
+            "edited": false,
+            "metadata": {},
+            "tool_mode": false
+          },
+          "type": "FactSheetComponent",
+          "id": "FactSheet_1",
+          "display_name": "Fact Sheet & Answers",
+          "description": "facts.yaml (the only source of answers), your saved answers, and the form questions still waiting for you."
+        },
+        "id": "FactSheet_1",
+        "type": "genericNode",
+        "position": {
+          "x": 0,
+          "y": 420
+        }
+      },
+      {
+        "data": {
+          "node": {
+            "template": {
+              "_type": "Component",
+              "code": {
+                "type": "code",
+                "required": true,
+                "placeholder": "",
+                "list": false,
+                "show": true,
+                "multiline": true,
+                "value": "from __future__ import annotations\nimport copy\nimport json\nimport os\nimport sys\nfrom dataclasses import asdict\nfrom pathlib import Path\nfrom typing import Any\n\n# The project's modules must be importable inside Langflow: start it from the project folder or set AUTO_APPLIER_HOME.\nfor _p in [Path.cwd(), Path(os.environ.get(\"AUTO_APPLIER_HOME\", \".\"))]:\n    if str(_p) not in sys.path:\n        sys.path.insert(0, str(_p))\n\nfrom langflow.custom import Component\nfrom langflow.io import BoolInput, DataInput, DropdownInput, IntInput, Output, StrInput\nfrom langflow.schema import Data\n\nfrom flow_helpers import DAEMON_RUNNING, browser_lock, jobs_of, open_store, outcomes, payload, profile_of, project_config, project_root, state_db_path\n\nclass InterruptedApplicationsComponent(Component):\n    \"\"\"Step 0 of a cycle: applications a crash or a killed process left half-done.\"\"\"\n\n    display_name = \"Interrupted Applications\"\n    description = (\"Crash recovery (step 0 of every cycle). After a submit click: unconfirmed, never resent. Nothing clicked forward: \"\n                   \"tried again. Anything else: parked for you. Shows them; 'Resolve now' applies those rules.\")\n    name = \"InterruptedApplicationsComponent\"\n    icon = \"LifeBuoy\"\n\n    inputs = [BoolInput(name=\"resolve_now\", display_name=\"Resolve Now\", value=False)]\n    outputs = [Output(name=\"report\", display_name=\"Recovery Report\", method=\"recover\")]\n\n    def recover(self) -> Data:\n        cfg = project_config()\n        minutes = int((cfg.get(\"stage3\") or {}).get(\"in_progress_stale_minutes\", 10))\n        with open_store(cfg) as store:\n            rows = store.conn.execute(\n                \"SELECT a.job_id, a.started_at, a.checkpoint_step, a.clicked_submit_at IS NOT NULL AS clicked, j.title, j.company \"\n                \"FROM applications a LEFT JOIN jobs j ON j.id = a.job_id \"\n                \"WHERE a.status = 'in_progress' AND datetime(a.started_at) < datetime('now', ?)\", (f\"-{minutes} minutes\",)).fetchall()\n            stale = [dict(r) for r in rows]\n            resolved = store.recover_interrupted(minutes) if getattr(self, \"resolve_now\", False) else None\n        return Data(data={\"stale_minutes\": minutes, \"interrupted\": stale, \"resolved\": resolved})\n\n    def build(self, resolve_now: bool = False) -> dict[str, Any]:\n        return _run(self, \"recover\", resolve_now=resolve_now)\n",
+                "fileTypes": [],
+                "file_path": "",
+                "password": false,
+                "name": "code",
+                "advanced": true,
+                "api_editable": false,
+                "dynamic": true,
+                "info": "",
+                "load_from_db": false,
+                "title_case": false
+              },
+              "resolve_now": {
+                "tool_mode": false,
+                "trace_as_metadata": true,
+                "list": false,
+                "list_add_label": "Add More",
+                "override_skip": false,
+                "required": false,
+                "placeholder": "",
+                "show": true,
+                "name": "resolve_now",
+                "value": false,
+                "display_name": "Resolve Now",
+                "advanced": false,
+                "api_editable": false,
+                "dynamic": false,
+                "info": "",
+                "title_case": false,
+                "track_in_telemetry": true,
+                "type": "bool",
+                "_input_type": "BoolInput"
+              }
+            },
+            "description": "Crash recovery (step 0 of every cycle). After a submit click: unconfirmed, never resent. Nothing clicked forward: tried again. Anything else: parked for you. Shows them; 'Resolve now' applies those rules.",
+            "icon": "LifeBuoy",
+            "base_classes": [
+              "JSON"
+            ],
+            "display_name": "Interrupted Applications",
+            "documentation": "",
+            "minimized": false,
+            "custom_fields": {},
+            "output_types": [],
+            "pinned": false,
+            "conditional_paths": [],
+            "frozen": false,
+            "outputs": [
+              {
+                "types": [
+                  "JSON"
+                ],
+                "selected": "JSON",
+                "name": "report",
+                "display_name": "Recovery Report",
+                "method": "recover",
+                "value": "__UNDEFINED__",
+                "cache": true,
+                "allows_loop": false,
+                "group_outputs": false,
+                "tool_mode": true
+              }
+            ],
+            "field_order": [
+              "resolve_now"
+            ],
+            "beta": false,
+            "legacy": false,
+            "edited": false,
+            "metadata": {},
+            "tool_mode": false
+          },
+          "type": "InterruptedApplicationsComponent",
+          "id": "Recovery_1",
+          "display_name": "Interrupted Applications",
+          "description": "Crash recovery (step 0 of every cycle). After a submit click: unconfirmed, never resent. Nothing clicked forward: tried again. Anything else: parked for you. Shows them; 'Resolve now' applies those rules."
+        },
+        "id": "Recovery_1",
+        "type": "genericNode",
+        "position": {
+          "x": 400,
+          "y": 0
+        }
+      },
+      {
+        "data": {
+          "node": {
+            "template": {
+              "_type": "Component",
+              "board": {
+                "tool_mode": false,
+                "trace_as_metadata": true,
+                "load_from_db": false,
+                "list": false,
+                "list_add_label": "Add More",
+                "override_skip": false,
+                "required": false,
+                "placeholder": "",
+                "show": true,
+                "name": "board",
+                "value": "",
+                "display_name": "Board (token or URL)",
+                "advanced": false,
+                "api_editable": false,
+                "dynamic": false,
+                "info": "Only for a single board: a Greenhouse/Lever company token, or a job-board URL.",
+                "title_case": false,
+                "track_in_telemetry": false,
+                "type": "str",
+                "_input_type": "StrInput"
+              },
+              "code": {
+                "type": "code",
+                "required": true,
+                "placeholder": "",
+                "list": false,
+                "show": true,
+                "multiline": true,
+                "value": "from __future__ import annotations\nimport copy\nimport json\nimport os\nimport sys\nfrom dataclasses import asdict\nfrom pathlib import Path\nfrom typing import Any\n\n# The project's modules must be importable inside Langflow: start it from the project folder or set AUTO_APPLIER_HOME.\nfor _p in [Path.cwd(), Path(os.environ.get(\"AUTO_APPLIER_HOME\", \".\"))]:\n    if str(_p) not in sys.path:\n        sys.path.insert(0, str(_p))\n\nfrom langflow.custom import Component\nfrom langflow.io import BoolInput, DataInput, DropdownInput, IntInput, Output, StrInput\nfrom langflow.schema import Data\n\nfrom flow_helpers import DAEMON_RUNNING, browser_lock, jobs_of, open_store, outcomes, payload, profile_of, project_config, project_root, state_db_path\n\nclass JobDiscoveryComponent(Component):\n    \"\"\"Step 1: postings from your configured boards (stage1.target_urls), or from one board.\"\"\"\n\n    display_name = \"Job Discovery\"\n    description = (\"Step 1. Reads your configured boards (stage1.target_urls) like the daemon, or one board. Greenhouse/Lever use their \"\n                   \"public APIs; other boards open the bot's browser (refused while the daemon runs).\")\n    name = \"JobDiscoveryComponent\"\n    icon = \"Globe\"\n\n    inputs = [\n        DropdownInput(name=\"source\", display_name=\"Source\", options=[\"configured boards\", \"greenhouse\", \"lever\", \"browser\"],\n                      value=\"configured boards\"),\n        StrInput(name=\"board\", display_name=\"Board (token or URL)\", value=\"\",\n                 info=\"Only for a single board: a Greenhouse/Lever company token, or a job-board URL.\"),\n    ]\n    outputs = [Output(name=\"jobs\", display_name=\"Discovered Jobs\", method=\"discover\")]\n\n    def discover(self) -> Data:\n        from daemon import parse_ats_target\n        from scraper import fetch_browser_jobs, fetch_greenhouse_jobs, fetch_lever_jobs\n\n        cfg = project_config()\n        source = (getattr(self, \"source\", None) or \"configured boards\").lower()\n        board = str(getattr(self, \"board\", \"\") or \"\").strip()\n        if source == \"configured boards\":\n            targets = [(\"auto\", str(t)) for t in (cfg.get(\"stage1\") or {}).get(\"target_urls\", [])]\n        else:\n            targets = [(source, board)] if board else []\n        api, browser = [], []\n        for kind, target in targets:\n            ats = parse_ats_target(target) if kind == \"auto\" else ((kind, target) if kind in (\"greenhouse\", \"lever\") else None)\n            (api if ats else browser).append((target, ats))\n\n        jobs: list[dict[str, Any]] = []\n        sources: list[dict[str, Any]] = []\n        for target, (kind, token) in api:\n            try:\n                found = fetch_greenhouse_jobs(token) if kind == \"greenhouse\" else fetch_lever_jobs(token)\n                jobs.extend(found)\n                sources.append({\"target\": target, \"count\": len(found)})\n            except Exception as e:\n                sources.append({\"target\": target, \"error\": f\"{type(e).__name__}: {e}\"[:200]})\n        if browser:\n            with browser_lock(cfg) as held:\n                for target, _ in browser:\n                    if not held:\n                        sources.append({\"target\": target, \"error\": DAEMON_RUNNING})\n                        continue\n                    b = cfg.get(\"browser\") or {}\n                    try:\n                        found = fetch_browser_jobs(target, user_data_dir=b.get(\"user_data_dir\", \"./.browser_profile\"),\n                                                   browser_type=b.get(\"type\", \"firefox\"))\n                        jobs.extend(found)\n                        sources.append({\"target\": target, \"count\": len(found)})\n                    except Exception as e:\n                        sources.append({\"target\": target, \"error\": f\"{type(e).__name__}: {e}\"[:200]})\n        return Data(data={\"jobs\": jobs, \"count\": len(jobs), \"sources\": sources})\n\n    def build(self, source: str = \"configured boards\", board: str = \"\") -> list[dict[str, Any]]:\n        return _run(self, \"discover\", source=source, board=board).get(\"jobs\", [])\n",
+                "fileTypes": [],
+                "file_path": "",
+                "password": false,
+                "name": "code",
+                "advanced": true,
+                "api_editable": false,
+                "dynamic": true,
+                "info": "",
+                "load_from_db": false,
+                "title_case": false
+              },
+              "source": {
+                "tool_mode": false,
+                "trace_as_metadata": true,
+                "options": [
+                  "configured boards",
+                  "greenhouse",
+                  "lever",
+                  "browser"
+                ],
+                "options_metadata": [],
+                "combobox": false,
+                "dialog_inputs": {},
+                "toggle": false,
+                "override_skip": false,
+                "required": false,
+                "placeholder": "",
+                "show": true,
+                "name": "source",
+                "value": "configured boards",
+                "display_name": "Source",
+                "advanced": false,
+                "api_editable": false,
+                "dynamic": false,
+                "info": "",
+                "title_case": false,
+                "track_in_telemetry": true,
+                "external_options": {},
+                "type": "str",
+                "_input_type": "DropdownInput"
+              }
+            },
+            "description": "Step 1. Reads your configured boards (stage1.target_urls) like the daemon, or one board. Greenhouse/Lever use their public APIs; other boards open the bot's browser (refused while the daemon runs).",
+            "icon": "Globe",
+            "base_classes": [
+              "JSON"
+            ],
+            "display_name": "Job Discovery",
             "documentation": "",
             "minimized": false,
             "custom_fields": {},
@@ -194,8 +365,8 @@
                 ],
                 "selected": "JSON",
                 "name": "jobs",
-                "display_name": "Scraped Jobs",
-                "method": "scrape_jobs",
+                "display_name": "Discovered Jobs",
+                "method": "discover",
                 "value": "__UNDEFINED__",
                 "cache": true,
                 "allows_loop": false,
@@ -204,26 +375,25 @@
               }
             ],
             "field_order": [
-              "board_token",
-              "ats_type"
+              "source",
+              "board"
             ],
             "beta": false,
             "legacy": false,
             "edited": false,
             "metadata": {},
-            "tool_mode": false,
-            "icon": "Globe"
+            "tool_mode": false
           },
-          "type": "JobScraperComponent",
-          "id": "JobScraper_1",
-          "display_name": "Job Scraper",
-          "description": "Ingests job postings from Greenhouse or Lever ATS boards."
+          "type": "JobDiscoveryComponent",
+          "id": "JobDiscovery_1",
+          "display_name": "Job Discovery",
+          "description": "Step 1. Reads your configured boards (stage1.target_urls) like the daemon, or one board. Greenhouse/Lever use their public APIs; other boards open the bot's browser (refused while the daemon runs)."
         },
-        "id": "JobScraper_1",
+        "id": "JobDiscovery_1",
         "type": "genericNode",
         "position": {
-          "x": 450,
-          "y": 100
+          "x": 400,
+          "y": 360
         }
       },
       {
@@ -243,7 +413,7 @@
                 "show": true,
                 "name": "jobs_data",
                 "value": "",
-                "display_name": "Scraped Jobs Data",
+                "display_name": "Discovered Jobs",
                 "advanced": false,
                 "api_editable": false,
                 "input_types": [
@@ -269,7 +439,7 @@
                 "show": true,
                 "name": "profile_data",
                 "value": "",
-                "display_name": "Candidate Profile Data",
+                "display_name": "Candidate Profile",
                 "advanced": false,
                 "api_editable": false,
                 "input_types": [
@@ -290,7 +460,7 @@
                 "list": false,
                 "show": true,
                 "multiline": true,
-                "value": "from __future__ import annotations\nimport json\nimport os\nimport sys\nfrom pathlib import Path\nfrom typing import Any\n\n# Ensure auto-applier directory is present in sys.path when executed in Langflow sandbox\nfor _p in [Path.cwd(), Path(os.environ.get(\"AUTO_APPLIER_HOME\", \".\"))]:\n    if str(_p) not in sys.path:\n        sys.path.insert(0, str(_p))\n\nfrom langflow.custom import Component\nfrom langflow.io import Output, StrInput, BoolInput, DataInput, FloatInput, DropdownInput\nfrom langflow.schema import Data\n\nfrom profile_gen import parse_resume_to_profile\nfrom scraper import fetch_browser_jobs, fetch_greenhouse_jobs, fetch_lever_jobs\nfrom stage2_filter.rank import stage2_run\nfrom stage3_apply.run import stage3_run\nfrom state import StateStore\nfrom outreach import craft_outreach_message, extract_recruiter_from_job_page, send_recruiter_outreach\n\nclass JobFilterComponent(Component):\n    \"\"\"Langflow Component to filter, deduplicate, and score job listings.\"\"\"\n\n    display_name = \"Job Filter & Ranker\"\n    description = \"Filters jobs by salary, exclusions, and ranks them by candidate skills overlap.\"\n    name = \"JobFilterComponent\"\n\n    inputs = [\n        DataInput(name=\"jobs_data\", display_name=\"Scraped Jobs Data\"),\n        DataInput(name=\"profile_data\", display_name=\"Candidate Profile Data\"),\n        FloatInput(name=\"min_score\", display_name=\"Min Match Score\", value=0.5),\n    ]\n    outputs = [\n        Output(name=\"filtered_jobs\", display_name=\"Filtered Jobs\", method=\"filter_jobs\")\n    ]\n\n    def filter_jobs(self) -> Data:\n        jobs_in = getattr(self, \"jobs_data\", None)\n        if hasattr(jobs_in, \"data\"):\n            jobs = jobs_in.data.get(\"jobs\", [])\n        elif isinstance(jobs_in, dict):\n            jobs = jobs_in.get(\"jobs\", [])\n        elif isinstance(jobs_in, list):\n            jobs = jobs_in\n        else:\n            jobs = []\n\n        prof_in = getattr(self, \"profile_data\", None)\n        if hasattr(prof_in, \"data\"):\n            prof = prof_in.data\n        elif isinstance(prof_in, dict):\n            prof = prof_in\n        else:\n            prof = CandidateProfileComponent().build()\n\n        store = StateStore(\"state.db\")\n        try:\n            run_id = store.start_run(\"stage2\", \"langflow_run\", \"langflow_prof\")\n            filtered, diag = stage2_run(jobs, prof, state=store, run_id=run_id)\n            store.finish_run(run_id, \"completed\")\n            print(f\"[Langflow] Filtered down to {len(filtered)} qualified postings.\")\n            return Data(data={\"jobs\": filtered, \"count\": len(filtered)})\n        finally:\n            store.close()\n\n    def build(self, jobs: list[dict[str, Any]], profile: dict[str, Any] | None = None) -> list[dict[str, Any]]:\n        self.jobs_data = Data(data={\"jobs\": jobs})\n        self.profile_data = Data(data=profile) if profile else None\n        res = self.filter_jobs()\n        data = res.data if hasattr(res, \"data\") else res\n        return data.get(\"jobs\", [])\n",
+                "value": "from __future__ import annotations\nimport copy\nimport json\nimport os\nimport sys\nfrom dataclasses import asdict\nfrom pathlib import Path\nfrom typing import Any\n\n# The project's modules must be importable inside Langflow: start it from the project folder or set AUTO_APPLIER_HOME.\nfor _p in [Path.cwd(), Path(os.environ.get(\"AUTO_APPLIER_HOME\", \".\"))]:\n    if str(_p) not in sys.path:\n        sys.path.insert(0, str(_p))\n\nfrom langflow.custom import Component\nfrom langflow.io import BoolInput, DataInput, DropdownInput, IntInput, Output, StrInput\nfrom langflow.schema import Data\n\nfrom flow_helpers import DAEMON_RUNNING, browser_lock, jobs_of, open_store, outcomes, payload, profile_of, project_config, project_root, state_db_path\n\nclass JobFilterComponent(Component):\n    \"\"\"Step 2: the daemon's filter and ranking, with your config.\"\"\"\n\n    display_name = \"Filter & Priority Ranker\"\n    description = (\"Step 2. Drops what you cannot or would not take (salary floor, location, exclusions, scams, weak matches), logs \"\n                   \"why, and orders the rest by composite priority (skills, location/work mode, salary) with a plain reason for each.\")\n    name = \"JobFilterComponent\"\n    icon = \"Filter\"\n\n    inputs = [\n        DataInput(name=\"jobs_data\", display_name=\"Discovered Jobs\"),\n        DataInput(name=\"profile_data\", display_name=\"Candidate Profile\"),\n    ]\n    outputs = [Output(name=\"filtered_jobs\", display_name=\"Ranked Jobs\", method=\"filter_jobs\")]\n\n    def filter_jobs(self) -> Data:\n        from stage2_filter.rank import stage2_run\n\n        cfg = project_config()\n        jobs, prof = jobs_of(getattr(self, \"jobs_data\", None)), profile_of(getattr(self, \"profile_data\", None))\n        with open_store(cfg) as store:\n            run_id = store.start_run(\"stage2\", \"langflow\", None)\n            ranked, diag = stage2_run(jobs, prof, state=store, run_id=run_id, config=cfg)\n            store.finish_run(run_id, \"completed\")\n        top = [{\"title\": j.get(\"title\"), \"company\": j.get(\"company\"), \"priority\": j.get(\"priority\"),\n                \"why\": j.get(\"rank_explanation\")} for j in ranked[:10]]\n        return Data(data={\"jobs\": ranked, \"count\": len(ranked), \"top\": top, \"diagnostics\": asdict(diag)})\n\n    def build(self, jobs: list[dict[str, Any]], profile: dict[str, Any] | None = None) -> list[dict[str, Any]]:\n        return _run(self, \"filter_jobs\", jobs_data={\"jobs\": jobs}, profile_data=profile or None).get(\"jobs\", [])\n",
                 "fileTypes": [],
                 "file_path": "",
                 "password": false,
@@ -301,34 +471,14 @@
                 "info": "",
                 "load_from_db": false,
                 "title_case": false
-              },
-              "min_score": {
-                "tool_mode": false,
-                "trace_as_metadata": true,
-                "list": false,
-                "list_add_label": "Add More",
-                "override_skip": false,
-                "required": false,
-                "placeholder": "",
-                "show": true,
-                "name": "min_score",
-                "value": 0.5,
-                "display_name": "Min Match Score",
-                "advanced": false,
-                "api_editable": false,
-                "dynamic": false,
-                "info": "",
-                "title_case": false,
-                "track_in_telemetry": true,
-                "type": "float",
-                "_input_type": "FloatInput"
               }
             },
-            "description": "Filters jobs by salary, exclusions, and ranks them by candidate skills overlap.",
+            "description": "Step 2. Drops what you cannot or would not take (salary floor, location, exclusions, scams, weak matches), logs why, and orders the rest by composite priority (skills, location/work mode, salary) with a plain reason for each.",
+            "icon": "Filter",
             "base_classes": [
               "JSON"
             ],
-            "display_name": "Job Filter & Ranker",
+            "display_name": "Filter & Priority Ranker",
             "documentation": "",
             "minimized": false,
             "custom_fields": {},
@@ -343,7 +493,7 @@
                 ],
                 "selected": "JSON",
                 "name": "filtered_jobs",
-                "display_name": "Filtered Jobs",
+                "display_name": "Ranked Jobs",
                 "method": "filter_jobs",
                 "value": "__UNDEFINED__",
                 "cache": true,
@@ -354,26 +504,24 @@
             ],
             "field_order": [
               "jobs_data",
-              "profile_data",
-              "min_score"
+              "profile_data"
             ],
             "beta": false,
             "legacy": false,
             "edited": false,
             "metadata": {},
-            "tool_mode": false,
-            "icon": "Filter"
+            "tool_mode": false
           },
           "type": "JobFilterComponent",
           "id": "JobFilter_1",
-          "display_name": "Job Filter & Ranker",
-          "description": "Filters jobs by salary, exclusions, and ranks them by candidate skills overlap."
+          "display_name": "Filter & Priority Ranker",
+          "description": "Step 2. Drops what you cannot or would not take (salary floor, location, exclusions, scams, weak matches), logs why, and orders the rest by composite priority (skills, location/work mode, salary) with a plain reason for each."
         },
         "id": "JobFilter_1",
         "type": "genericNode",
         "position": {
           "x": 800,
-          "y": 150
+          "y": 180
         }
       },
       {
@@ -381,6 +529,32 @@
           "node": {
             "template": {
               "_type": "Component",
+              "after_recovery": {
+                "tool_mode": false,
+                "trace_as_metadata": true,
+                "list": false,
+                "list_add_label": "Add More",
+                "trace_as_input": true,
+                "override_skip": false,
+                "required": false,
+                "placeholder": "",
+                "show": true,
+                "name": "after_recovery",
+                "value": "",
+                "display_name": "Run After (recovery)",
+                "advanced": false,
+                "api_editable": false,
+                "input_types": [
+                  "Data",
+                  "JSON"
+                ],
+                "dynamic": false,
+                "info": "Optional: connect Interrupted Applications so it runs first.",
+                "title_case": false,
+                "track_in_telemetry": false,
+                "type": "other",
+                "_input_type": "JSONInput"
+              },
               "filtered_jobs_data": {
                 "tool_mode": false,
                 "trace_as_metadata": true,
@@ -393,7 +567,7 @@
                 "show": true,
                 "name": "filtered_jobs_data",
                 "value": "",
-                "display_name": "Filtered Jobs Data",
+                "display_name": "Ranked Jobs",
                 "advanced": false,
                 "api_editable": false,
                 "input_types": [
@@ -419,7 +593,7 @@
                 "show": true,
                 "name": "profile_data",
                 "value": "",
-                "display_name": "Candidate Profile Data",
+                "display_name": "Candidate Profile",
                 "advanced": false,
                 "api_editable": false,
                 "input_types": [
@@ -437,6 +611,7 @@
                 "tool_mode": false,
                 "trace_as_metadata": true,
                 "options": [
+                  "from config",
                   "firefox",
                   "chromium"
                 ],
@@ -449,7 +624,7 @@
                 "placeholder": "",
                 "show": true,
                 "name": "browser",
-                "value": "firefox",
+                "value": "from config",
                 "display_name": "Browser Engine",
                 "advanced": false,
                 "api_editable": false,
@@ -468,7 +643,7 @@
                 "list": false,
                 "show": true,
                 "multiline": true,
-                "value": "from __future__ import annotations\nimport json\nimport os\nimport sys\nfrom pathlib import Path\nfrom typing import Any\n\n# Ensure auto-applier directory is present in sys.path when executed in Langflow sandbox\nfor _p in [Path.cwd(), Path(os.environ.get(\"AUTO_APPLIER_HOME\", \".\"))]:\n    if str(_p) not in sys.path:\n        sys.path.insert(0, str(_p))\n\nfrom langflow.custom import Component\nfrom langflow.io import Output, StrInput, BoolInput, DataInput, FloatInput, DropdownInput\nfrom langflow.schema import Data\n\nfrom profile_gen import parse_resume_to_profile\nfrom scraper import fetch_browser_jobs, fetch_greenhouse_jobs, fetch_lever_jobs\nfrom stage2_filter.rank import stage2_run\nfrom stage3_apply.run import stage3_run\nfrom state import StateStore\nfrom outreach import craft_outreach_message, extract_recruiter_from_job_page, send_recruiter_outreach\n\nclass AutoApplierComponent(Component):\n    \"\"\"Langflow Component to run autonomous or dry-run applications in browser.\"\"\"\n\n    display_name = \"Auto Applier Engine\"\n    description = \"Executes multi-ATS form filling and submissions with pre-authenticated sessions.\"\n    name = \"AutoApplierComponent\"\n\n    inputs = [\n        DataInput(name=\"filtered_jobs_data\", display_name=\"Filtered Jobs Data\"),\n        DataInput(name=\"profile_data\", display_name=\"Candidate Profile Data\"),\n        BoolInput(name=\"dry_run\", display_name=\"Dry Run (No Actual Submit)\", value=True),\n        BoolInput(name=\"enable_outreach\", display_name=\"Recruiter Outreach\", value=True),\n        DropdownInput(\n            name=\"browser\",\n            display_name=\"Browser Engine\",\n            options=[\"firefox\", \"chromium\"],\n            value=\"firefox\",\n        ),\n    ]\n    outputs = [\n        Output(name=\"application_results\", display_name=\"Application Results\", method=\"run_apply\")\n    ]\n\n    def run_apply(self) -> Data:\n        jobs_in = getattr(self, \"filtered_jobs_data\", None)\n        if hasattr(jobs_in, \"data\"):\n            jobs = jobs_in.data.get(\"jobs\", [])\n        elif isinstance(jobs_in, dict):\n            jobs = jobs_in.get(\"jobs\", [])\n        elif isinstance(jobs_in, list):\n            jobs = jobs_in\n        else:\n            jobs = []\n\n        prof_in = getattr(self, \"profile_data\", None)\n        if hasattr(prof_in, \"data\"):\n            prof = prof_in.data\n        elif isinstance(prof_in, dict):\n            prof = prof_in\n        else:\n            prof_file = Path(\"profile.json\")\n            if prof_file.is_file():\n                prof = json.loads(prof_file.read_text(encoding=\"utf-8\"))\n            else:\n                prof = parse_resume_to_profile()\n\n        dry_run = getattr(self, \"dry_run\", True)\n        browser = getattr(self, \"browser\", \"firefox\")\n        enable_outreach = getattr(self, \"enable_outreach\", True)\n\n        store = StateStore(\"state.db\")\n        try:\n            run_id = store.start_run(\"stage3\", \"langflow_apply\", \"langflow_prof\")\n            cfg = {\n                \"stage3\": {\"mode\": \"dry_run\" if dry_run else \"autonomous\"},\n                \"browser\": {\"type\": browser},\n                \"outreach\": {\"enabled\": enable_outreach},\n            }\n            stage3_run(jobs, prof, state=store, run_id=run_id, config=cfg)\n            store.finish_run(run_id, \"completed\")\n            return Data(\n                data={\n                    \"status\": \"success\",\n                    \"jobs_processed\": len(jobs),\n                    \"mode\": cfg[\"stage3\"][\"mode\"],\n                    \"browser\": browser,\n                }\n            )\n        finally:\n            store.close()\n\n    def build(self, jobs: list[dict[str, Any]], dry_run: bool = True) -> dict[str, Any]:\n        self.filtered_jobs_data = Data(data={\"jobs\": jobs})\n        self.dry_run = dry_run\n        res = self.run_apply()\n        return res.data if hasattr(res, \"data\") else res\n",
+                "value": "from __future__ import annotations\nimport copy\nimport json\nimport os\nimport sys\nfrom dataclasses import asdict\nfrom pathlib import Path\nfrom typing import Any\n\n# The project's modules must be importable inside Langflow: start it from the project folder or set AUTO_APPLIER_HOME.\nfor _p in [Path.cwd(), Path(os.environ.get(\"AUTO_APPLIER_HOME\", \".\"))]:\n    if str(_p) not in sys.path:\n        sys.path.insert(0, str(_p))\n\nfrom langflow.custom import Component\nfrom langflow.io import BoolInput, DataInput, DropdownInput, IntInput, Output, StrInput\nfrom langflow.schema import Data\n\nfrom flow_helpers import DAEMON_RUNNING, browser_lock, jobs_of, open_store, outcomes, payload, profile_of, project_config, project_root, state_db_path\n\nclass AutoApplierComponent(Component):\n    \"\"\"Step 3: the daemon's stage 3 on the ranked jobs, with every gate it has.\"\"\"\n\n    display_name = \"Auto Applier\"\n    description = (\"Step 3 (dry run by default). Per job: fit gate, answers only from your facts, the bounded agent (step/retry/time \"\n                   \"limits) or a saved path, probation for new sites, then the submit gate. Returns each job's outcome, reason and \"\n                   \"screenshot. Refused while the daemon runs (it owns the browser).\")\n    name = \"AutoApplierComponent\"\n    icon = \"Play\"\n\n    inputs = [\n        DataInput(name=\"filtered_jobs_data\", display_name=\"Ranked Jobs\"),\n        DataInput(name=\"profile_data\", display_name=\"Candidate Profile\"),\n        DataInput(name=\"after_recovery\", display_name=\"Run After (recovery)\", required=False,\n                  info=\"Optional: connect Interrupted Applications so it runs first.\"),\n        BoolInput(name=\"dry_run\", display_name=\"Dry Run (nothing is submitted)\", value=True),\n        BoolInput(name=\"enable_outreach\", display_name=\"Recruiter Outreach (drafts wait for your OK)\", value=False),\n        IntInput(name=\"max_jobs\", display_name=\"Max Jobs (0 = all)\", value=0),\n        DropdownInput(name=\"browser\", display_name=\"Browser Engine\", options=[\"from config\", \"firefox\", \"chromium\"], value=\"from config\"),\n    ]\n    outputs = [Output(name=\"application_results\", display_name=\"Application Results\", method=\"run_apply\")]\n\n    def run_apply(self) -> Data:\n        from stage3_apply.run import stage3_run\n\n        cfg = copy.deepcopy(project_config())\n        jobs, prof = jobs_of(getattr(self, \"filtered_jobs_data\", None)), profile_of(getattr(self, \"profile_data\", None))\n        limit = int(getattr(self, \"max_jobs\", 0) or 0)\n        if limit > 0:\n            jobs = jobs[:limit]\n        dry = bool(getattr(self, \"dry_run\", True))\n        if dry:\n            cfg.setdefault(\"stage3\", {})[\"mode\"] = \"dry_run\"           # authoritative for stage 3, whatever the profile says\n            prof = {**prof, \"mode\": \"dry_run\"}\n        if not getattr(self, \"enable_outreach\", False):\n            cfg.setdefault(\"outreach\", {})[\"enabled\"] = False\n        engine = str(getattr(self, \"browser\", \"from config\") or \"from config\")\n        if engine != \"from config\":\n            cfg.setdefault(\"browser\", {})[\"type\"] = engine\n        if not jobs:\n            return Data(data={\"status\": \"nothing to do\", \"processed\": 0, \"outcomes\": []})\n        with browser_lock(cfg) as held:\n            if not held:\n                return Data(data={\"status\": \"refused\", \"reason\": DAEMON_RUNNING, \"processed\": 0, \"outcomes\": []})\n            with open_store(cfg) as store:\n                run_id = store.start_run(\"stage3\", \"langflow\", None)\n                try:\n                    stage3_run(jobs, prof, state=store, run_id=run_id, config=cfg)\n                    store.finish_run(run_id, \"completed\")\n                except Exception as e:\n                    store.finish_run(run_id, \"failed\", error=str(e)[:300])\n                    raise\n                results = outcomes(store, [str(j.get(\"id\")) for j in jobs if j.get(\"id\")])\n        return Data(data={\"status\": \"done\", \"mode\": \"dry_run\" if dry else (prof.get(\"mode\") or cfg.get(\"stage3\", {}).get(\"mode\")),\n                          \"processed\": len(jobs), \"outcomes\": results})\n\n    def build(self, jobs: list[dict[str, Any]], dry_run: bool = True) -> dict[str, Any]:\n        return _run(self, \"run_apply\", filtered_jobs_data={\"jobs\": jobs}, dry_run=dry_run)\n",
                 "fileTypes": [],
                 "file_path": "",
                 "password": false,
@@ -491,7 +666,7 @@
                 "show": true,
                 "name": "dry_run",
                 "value": true,
-                "display_name": "Dry Run (No Actual Submit)",
+                "display_name": "Dry Run (nothing is submitted)",
                 "advanced": false,
                 "api_editable": false,
                 "dynamic": false,
@@ -512,7 +687,7 @@
                 "show": true,
                 "name": "enable_outreach",
                 "value": false,
-                "display_name": "Recruiter Outreach",
+                "display_name": "Recruiter Outreach (drafts wait for your OK)",
                 "advanced": false,
                 "api_editable": false,
                 "dynamic": false,
@@ -521,13 +696,35 @@
                 "track_in_telemetry": true,
                 "type": "bool",
                 "_input_type": "BoolInput"
+              },
+              "max_jobs": {
+                "tool_mode": false,
+                "trace_as_metadata": true,
+                "list": false,
+                "list_add_label": "Add More",
+                "override_skip": false,
+                "required": false,
+                "placeholder": "",
+                "show": true,
+                "name": "max_jobs",
+                "value": 0,
+                "display_name": "Max Jobs (0 = all)",
+                "advanced": false,
+                "api_editable": false,
+                "dynamic": false,
+                "info": "",
+                "title_case": false,
+                "track_in_telemetry": true,
+                "type": "int",
+                "_input_type": "IntInput"
               }
             },
-            "description": "Executes multi-ATS form filling and submissions with pre-authenticated sessions.",
+            "description": "Step 3 (dry run by default). Per job: fit gate, answers only from your facts, the bounded agent (step/retry/time limits) or a saved path, probation for new sites, then the submit gate. Returns each job's outcome, reason and screenshot. Refused while the daemon runs (it owns the browser).",
+            "icon": "Play",
             "base_classes": [
               "JSON"
             ],
-            "display_name": "Auto Applier Engine",
+            "display_name": "Auto Applier",
             "documentation": "",
             "minimized": false,
             "custom_fields": {},
@@ -554,27 +751,252 @@
             "field_order": [
               "filtered_jobs_data",
               "profile_data",
+              "after_recovery",
               "dry_run",
               "enable_outreach",
+              "max_jobs",
               "browser"
             ],
             "beta": false,
             "legacy": false,
             "edited": false,
             "metadata": {},
-            "tool_mode": false,
-            "icon": "Play"
+            "tool_mode": false
           },
           "type": "AutoApplierComponent",
           "id": "AutoApplier_1",
-          "display_name": "Auto Applier Engine",
-          "description": "Executes multi-ATS form filling and submissions with pre-authenticated sessions."
+          "display_name": "Auto Applier",
+          "description": "Step 3 (dry run by default). Per job: fit gate, answers only from your facts, the bounded agent (step/retry/time limits) or a saved path, probation for new sites, then the submit gate. Returns each job's outcome, reason and screenshot. Refused while the daemon runs (it owns the browser)."
         },
         "id": "AutoApplier_1",
         "type": "genericNode",
         "position": {
-          "x": 1180,
-          "y": 150
+          "x": 1200,
+          "y": 180
+        }
+      },
+      {
+        "data": {
+          "node": {
+            "template": {
+              "_type": "Component",
+              "after": {
+                "tool_mode": false,
+                "trace_as_metadata": true,
+                "list": false,
+                "list_add_label": "Add More",
+                "trace_as_input": true,
+                "override_skip": false,
+                "required": false,
+                "placeholder": "",
+                "show": true,
+                "name": "after",
+                "value": "",
+                "display_name": "Run After (apply)",
+                "advanced": false,
+                "api_editable": false,
+                "input_types": [
+                  "Data",
+                  "JSON"
+                ],
+                "dynamic": false,
+                "info": "",
+                "title_case": false,
+                "track_in_telemetry": false,
+                "type": "other",
+                "_input_type": "JSONInput"
+              },
+              "code": {
+                "type": "code",
+                "required": true,
+                "placeholder": "",
+                "list": false,
+                "show": true,
+                "multiline": true,
+                "value": "from __future__ import annotations\nimport copy\nimport json\nimport os\nimport sys\nfrom dataclasses import asdict\nfrom pathlib import Path\nfrom typing import Any\n\n# The project's modules must be importable inside Langflow: start it from the project folder or set AUTO_APPLIER_HOME.\nfor _p in [Path.cwd(), Path(os.environ.get(\"AUTO_APPLIER_HOME\", \".\"))]:\n    if str(_p) not in sys.path:\n        sys.path.insert(0, str(_p))\n\nfrom langflow.custom import Component\nfrom langflow.io import BoolInput, DataInput, DropdownInput, IntInput, Output, StrInput\nfrom langflow.schema import Data\n\nfrom flow_helpers import DAEMON_RUNNING, browser_lock, jobs_of, open_store, outcomes, payload, profile_of, project_config, project_root, state_db_path\n\nclass SecondLookComponent(Component):\n    \"\"\"Step 4: applications sent but never confirmed, looked at again where the site remembers them.\"\"\"\n\n    display_name = \"Second Look\"\n    description = (\"Step 4 (reverify). Unconfirmed applications are never resent; on sites that remember applications (LinkedIn \"\n                   \"shows 'Applied') the posting is read again and the application upgraded to submitted. 'Run now' opens the browser \"\n                   \"(refused while the daemon runs).\")\n    name = \"SecondLookComponent\"\n    icon = \"ScanSearch\"\n\n    inputs = [\n        DataInput(name=\"after\", display_name=\"Run After (apply)\", required=False),\n        BoolInput(name=\"run_now\", display_name=\"Run Now\", value=False),\n    ]\n    outputs = [Output(name=\"report\", display_name=\"Second-Look Report\", method=\"second_look\")]\n\n    def second_look(self) -> Data:\n        import reverify\n\n        cfg = project_config()\n        ran = None\n        if getattr(self, \"run_now\", False):\n            with browser_lock(cfg) as held:\n                if held:\n                    with open_store(cfg) as store:\n                        ran = asdict(reverify.run(store, cfg))\n                else:\n                    ran = {\"refused\": DAEMON_RUNNING}\n        with open_store(cfg) as store:\n            rows = store.unconfirmed_with_checks()\n        waiting = [{\"job_id\": r.get(\"job_id\"), \"title\": r.get(\"title\"), \"company\": r.get(\"company\"), \"looks_without_proof\": r.get(\"misses\", 0)}\n                   for r in rows]\n        return Data(data={\"unconfirmed\": waiting, \"count\": len(waiting), \"ran\": ran, \"command\": \"python reverify.py status\"})\n\n    def build(self, run_now: bool = False) -> dict[str, Any]:\n        return _run(self, \"second_look\", run_now=run_now)\n",
+                "fileTypes": [],
+                "file_path": "",
+                "password": false,
+                "name": "code",
+                "advanced": true,
+                "api_editable": false,
+                "dynamic": true,
+                "info": "",
+                "load_from_db": false,
+                "title_case": false
+              },
+              "run_now": {
+                "tool_mode": false,
+                "trace_as_metadata": true,
+                "list": false,
+                "list_add_label": "Add More",
+                "override_skip": false,
+                "required": false,
+                "placeholder": "",
+                "show": true,
+                "name": "run_now",
+                "value": false,
+                "display_name": "Run Now",
+                "advanced": false,
+                "api_editable": false,
+                "dynamic": false,
+                "info": "",
+                "title_case": false,
+                "track_in_telemetry": true,
+                "type": "bool",
+                "_input_type": "BoolInput"
+              }
+            },
+            "description": "Step 4 (reverify). Unconfirmed applications are never resent; on sites that remember applications (LinkedIn shows 'Applied') the posting is read again and the application upgraded to submitted. 'Run now' opens the browser (refused while the daemon runs).",
+            "icon": "ScanSearch",
+            "base_classes": [
+              "JSON"
+            ],
+            "display_name": "Second Look",
+            "documentation": "",
+            "minimized": false,
+            "custom_fields": {},
+            "output_types": [],
+            "pinned": false,
+            "conditional_paths": [],
+            "frozen": false,
+            "outputs": [
+              {
+                "types": [
+                  "JSON"
+                ],
+                "selected": "JSON",
+                "name": "report",
+                "display_name": "Second-Look Report",
+                "method": "second_look",
+                "value": "__UNDEFINED__",
+                "cache": true,
+                "allows_loop": false,
+                "group_outputs": false,
+                "tool_mode": true
+              }
+            ],
+            "field_order": [
+              "after",
+              "run_now"
+            ],
+            "beta": false,
+            "legacy": false,
+            "edited": false,
+            "metadata": {},
+            "tool_mode": false
+          },
+          "type": "SecondLookComponent",
+          "id": "SecondLook_1",
+          "display_name": "Second Look",
+          "description": "Step 4 (reverify). Unconfirmed applications are never resent; on sites that remember applications (LinkedIn shows 'Applied') the posting is read again and the application upgraded to submitted. 'Run now' opens the browser (refused while the daemon runs)."
+        },
+        "id": "SecondLook_1",
+        "type": "genericNode",
+        "position": {
+          "x": 1650,
+          "y": 0
+        }
+      },
+      {
+        "data": {
+          "node": {
+            "template": {
+              "_type": "Component",
+              "after": {
+                "tool_mode": false,
+                "trace_as_metadata": true,
+                "list": false,
+                "list_add_label": "Add More",
+                "trace_as_input": true,
+                "override_skip": false,
+                "required": false,
+                "placeholder": "",
+                "show": true,
+                "name": "after",
+                "value": "",
+                "display_name": "Run After (apply)",
+                "advanced": false,
+                "api_editable": false,
+                "input_types": [
+                  "Data",
+                  "JSON"
+                ],
+                "dynamic": false,
+                "info": "",
+                "title_case": false,
+                "track_in_telemetry": false,
+                "type": "other",
+                "_input_type": "JSONInput"
+              },
+              "code": {
+                "type": "code",
+                "required": true,
+                "placeholder": "",
+                "list": false,
+                "show": true,
+                "multiline": true,
+                "value": "from __future__ import annotations\nimport copy\nimport json\nimport os\nimport sys\nfrom dataclasses import asdict\nfrom pathlib import Path\nfrom typing import Any\n\n# The project's modules must be importable inside Langflow: start it from the project folder or set AUTO_APPLIER_HOME.\nfor _p in [Path.cwd(), Path(os.environ.get(\"AUTO_APPLIER_HOME\", \".\"))]:\n    if str(_p) not in sys.path:\n        sys.path.insert(0, str(_p))\n\nfrom langflow.custom import Component\nfrom langflow.io import BoolInput, DataInput, DropdownInput, IntInput, Output, StrInput\nfrom langflow.schema import Data\n\nfrom flow_helpers import DAEMON_RUNNING, browser_lock, jobs_of, open_store, outcomes, payload, profile_of, project_config, project_root, state_db_path\n\nclass NeedsYouComponent(Component):\n    \"\"\"Everything only you can do right now, each with the exact command or page.\"\"\"\n\n    display_name = \"Needs You\"\n    description = \"Open questions, login walls, fit disagreements, outreach drafts, jobs to apply for by hand or check, probation sites.\"\n    name = \"NeedsYouComponent\"\n    icon = \"BellRing\"\n\n    inputs = [DataInput(name=\"after\", display_name=\"Run After (apply)\", required=False)]\n    outputs = [Output(name=\"actions\", display_name=\"Actions\", method=\"actions\")]\n\n    def actions(self) -> Data:\n        import digest\n\n        db = state_db_path()\n        if not db.is_file():\n            return Data(data={\"actions\": [], \"note\": \"No state.db yet: the daemon has never run here.\"})\n        conn = digest.open_read_only(db)\n        try:\n            found = digest.build(conn)[\"actions\"]\n        finally:\n            conn.close()\n        return Data(data={\"actions\": found, \"count\": sum(a[\"count\"] for a in found)})\n\n    def build(self) -> dict[str, Any]:\n        return _run(self, \"actions\")\n",
+                "fileTypes": [],
+                "file_path": "",
+                "password": false,
+                "name": "code",
+                "advanced": true,
+                "api_editable": false,
+                "dynamic": true,
+                "info": "",
+                "load_from_db": false,
+                "title_case": false
+              }
+            },
+            "description": "Open questions, login walls, fit disagreements, outreach drafts, jobs to apply for by hand or check, probation sites.",
+            "icon": "BellRing",
+            "base_classes": [
+              "JSON"
+            ],
+            "display_name": "Needs You",
+            "documentation": "",
+            "minimized": false,
+            "custom_fields": {},
+            "output_types": [],
+            "pinned": false,
+            "conditional_paths": [],
+            "frozen": false,
+            "outputs": [
+              {
+                "types": [
+                  "JSON"
+                ],
+                "selected": "JSON",
+                "name": "actions",
+                "display_name": "Actions",
+                "method": "actions",
+                "value": "__UNDEFINED__",
+                "cache": true,
+                "allows_loop": false,
+                "group_outputs": false,
+                "tool_mode": true
+              }
+            ],
+            "field_order": [
+              "after"
+            ],
+            "beta": false,
+            "legacy": false,
+            "edited": false,
+            "metadata": {},
+            "tool_mode": false
+          },
+          "type": "NeedsYouComponent",
+          "id": "NeedsYou_1",
+          "display_name": "Needs You",
+          "description": "Open questions, login walls, fit disagreements, outreach drafts, jobs to apply for by hand or check, probation sites."
+        },
+        "id": "NeedsYou_1",
+        "type": "genericNode",
+        "position": {
+          "x": 1650,
+          "y": 380
         }
       },
       {
@@ -589,7 +1011,7 @@
                 "list": false,
                 "show": true,
                 "multiline": true,
-                "value": "from __future__ import annotations\nimport json\nimport os\nimport sys\nfrom pathlib import Path\nfrom typing import Any\n\n# Ensure auto-applier directory is present in sys.path when executed in Langflow sandbox\nfor _p in [Path.cwd(), Path(os.environ.get(\"AUTO_APPLIER_HOME\", \".\"))]:\n    if str(_p) not in sys.path:\n        sys.path.insert(0, str(_p))\n\nfrom langflow.custom import Component\nfrom langflow.io import Output, StrInput, BoolInput, DataInput, FloatInput, DropdownInput\nfrom langflow.schema import Data\n\nfrom profile_gen import parse_resume_to_profile\nfrom scraper import fetch_browser_jobs, fetch_greenhouse_jobs, fetch_lever_jobs\nfrom stage2_filter.rank import stage2_run\nfrom stage3_apply.run import stage3_run\nfrom state import StateStore\nfrom outreach import craft_outreach_message, extract_recruiter_from_job_page, send_recruiter_outreach\n\nclass StateMonitorComponent(Component):\n    \"\"\"Langflow Component to query SQLite database metrics and recent runs.\"\"\"\n\n    display_name = \"Application Metrics\"\n    description = \"Queries state.db for application counts, runs, and success metrics.\"\n    name = \"StateMonitorComponent\"\n\n    inputs = []\n    outputs = [\n        Output(name=\"metrics\", display_name=\"Metrics Data\", method=\"get_metrics\")\n    ]\n\n    def get_metrics(self) -> Data:\n        store = StateStore(\"state.db\")\n        try:\n            cur = store.conn.cursor()\n            cur.execute(\"SELECT COUNT(*) FROM jobs\")\n            total_jobs = cur.fetchone()[0]\n            cur.execute(\"SELECT COUNT(*) FROM applications WHERE status = 'submitted'\")\n            submitted = cur.fetchone()[0]\n            cur.execute(\"SELECT COUNT(*) FROM applications WHERE status = 'pending'\")\n            pending = cur.fetchone()[0]\n            cur.execute(\"SELECT COUNT(*) FROM applications WHERE status = 'skipped'\")\n            skipped = cur.fetchone()[0]\n            try:\n                cur.execute(\"SELECT COUNT(*) FROM recruiter_outreach WHERE status IN ('sent', 'drafted')\")\n                outreaches = cur.fetchone()[0]\n            except Exception:\n                outreaches = 0\n            return Data(\n                data={\n                    \"total_jobs\": total_jobs,\n                    \"submitted\": submitted,\n                    \"pending\": pending,\n                    \"skipped\": skipped,\n                    \"recruiter_outreaches\": outreaches,\n                }\n            )\n        finally:\n            store.close()\n\n    def build(self) -> dict[str, Any]:\n        res = self.get_metrics()\n        return res.data if hasattr(res, \"data\") else res\n",
+                "value": "from __future__ import annotations\nimport copy\nimport json\nimport os\nimport sys\nfrom dataclasses import asdict\nfrom pathlib import Path\nfrom typing import Any\n\n# The project's modules must be importable inside Langflow: start it from the project folder or set AUTO_APPLIER_HOME.\nfor _p in [Path.cwd(), Path(os.environ.get(\"AUTO_APPLIER_HOME\", \".\"))]:\n    if str(_p) not in sys.path:\n        sys.path.insert(0, str(_p))\n\nfrom langflow.custom import Component\nfrom langflow.io import BoolInput, DataInput, DropdownInput, IntInput, Output, StrInput\nfrom langflow.schema import Data\n\nfrom flow_helpers import DAEMON_RUNNING, browser_lock, jobs_of, open_store, outcomes, payload, profile_of, project_config, project_root, state_db_path\n\nclass WaitingForLoginComponent(Component):\n    \"\"\"Jobs parked at a sign-in wall, with the command that signs in and continues each one.\"\"\"\n\n    display_name = \"Waiting for Login\"\n    description = \"Jobs parked at a sign-in wall. Continue one: python daemon.py --resume-login <job_id>, or 'Sign in and continue' in gui.bat.\"\n    name = \"WaitingForLoginComponent\"\n    icon = \"LogIn\"\n\n    inputs = []\n    outputs = [Output(name=\"waiting\", display_name=\"Waiting Jobs\", method=\"waiting\")]\n\n    def waiting(self) -> Data:\n        import resume_login\n\n        with open_store() as store:\n            rows = resume_login.waiting(store)\n        return Data(data={\"count\": len(rows), \"jobs\": [\n            {\"job_id\": r[\"job_id\"], \"title\": r.get(\"title\"), \"company\": r.get(\"company\"), \"sign_in_page\": r.get(\"login_url\") or \"\",\n             \"continue\": f\"python daemon.py --resume-login {r['job_id']}\"} for r in rows]})\n\n    def build(self) -> dict[str, Any]:\n        return _run(self, \"waiting\")\n",
                 "fileTypes": [],
                 "file_path": "",
                 "password": false,
@@ -602,7 +1024,503 @@
                 "title_case": false
               }
             },
-            "description": "Queries state.db for application counts, runs, and success metrics.",
+            "description": "Jobs parked at a sign-in wall. Continue one: python daemon.py --resume-login <job_id>, or 'Sign in and continue' in gui.bat.",
+            "icon": "LogIn",
+            "base_classes": [
+              "JSON"
+            ],
+            "display_name": "Waiting for Login",
+            "documentation": "",
+            "minimized": false,
+            "custom_fields": {},
+            "output_types": [],
+            "pinned": false,
+            "conditional_paths": [],
+            "frozen": false,
+            "outputs": [
+              {
+                "types": [
+                  "JSON"
+                ],
+                "selected": "JSON",
+                "name": "waiting",
+                "display_name": "Waiting Jobs",
+                "method": "waiting",
+                "value": "__UNDEFINED__",
+                "cache": true,
+                "allows_loop": false,
+                "group_outputs": false,
+                "tool_mode": true
+              }
+            ],
+            "field_order": [],
+            "beta": false,
+            "legacy": false,
+            "edited": false,
+            "metadata": {},
+            "tool_mode": false
+          },
+          "type": "WaitingForLoginComponent",
+          "id": "WaitingForLogin_1",
+          "display_name": "Waiting for Login",
+          "description": "Jobs parked at a sign-in wall. Continue one: python daemon.py --resume-login <job_id>, or 'Sign in and continue' in gui.bat."
+        },
+        "id": "WaitingForLogin_1",
+        "type": "genericNode",
+        "position": {
+          "x": 1650,
+          "y": 700
+        }
+      },
+      {
+        "data": {
+          "node": {
+            "template": {
+              "_type": "Component",
+              "after": {
+                "tool_mode": false,
+                "trace_as_metadata": true,
+                "list": false,
+                "list_add_label": "Add More",
+                "trace_as_input": true,
+                "override_skip": false,
+                "required": false,
+                "placeholder": "",
+                "show": true,
+                "name": "after",
+                "value": "",
+                "display_name": "Run After",
+                "advanced": false,
+                "api_editable": false,
+                "input_types": [
+                  "Data",
+                  "JSON"
+                ],
+                "dynamic": false,
+                "info": "",
+                "title_case": false,
+                "track_in_telemetry": false,
+                "type": "other",
+                "_input_type": "JSONInput"
+              },
+              "code": {
+                "type": "code",
+                "required": true,
+                "placeholder": "",
+                "list": false,
+                "show": true,
+                "multiline": true,
+                "value": "from __future__ import annotations\nimport copy\nimport json\nimport os\nimport sys\nfrom dataclasses import asdict\nfrom pathlib import Path\nfrom typing import Any\n\n# The project's modules must be importable inside Langflow: start it from the project folder or set AUTO_APPLIER_HOME.\nfor _p in [Path.cwd(), Path(os.environ.get(\"AUTO_APPLIER_HOME\", \".\"))]:\n    if str(_p) not in sys.path:\n        sys.path.insert(0, str(_p))\n\nfrom langflow.custom import Component\nfrom langflow.io import BoolInput, DataInput, DropdownInput, IntInput, Output, StrInput\nfrom langflow.schema import Data\n\nfrom flow_helpers import DAEMON_RUNNING, browser_lock, jobs_of, open_store, outcomes, payload, profile_of, project_config, project_root, state_db_path\n\nclass DailyDigestComponent(Component):\n    \"\"\"The daily digest (python digest.py): submitted, blocked and why, after you applied, what needs you.\"\"\"\n\n    display_name = \"Daily Digest\"\n    description = \"The same report as python digest.py for the last N days: submitted (best first), blocked/skipped by reason, after you applied, what needs you.\"\n    name = \"DailyDigestComponent\"\n    icon = \"Newspaper\"\n\n    inputs = [\n        DataInput(name=\"after\", display_name=\"Run After\", required=False),\n        IntInput(name=\"days\", display_name=\"Days\", value=1),\n    ]\n    outputs = [Output(name=\"digest\", display_name=\"Digest\", method=\"digest\")]\n\n    def digest(self) -> Data:\n        import digest\n\n        days = max(1, min(digest.MAX_DAYS, int(getattr(self, \"days\", 1) or 1)))\n        db = state_db_path()\n        if not db.is_file():\n            return Data(data={\"text\": \"No state.db yet: the daemon has never run here.\"})\n        conn = digest.open_read_only(db)\n        try:\n            d = digest.build(conn, days=days)\n        finally:\n            conn.close()\n        return Data(data={**d, \"text\": digest.format_text(d)})\n\n    def build(self, days: int = 1) -> dict[str, Any]:\n        return _run(self, \"digest\", days=days)\n",
+                "fileTypes": [],
+                "file_path": "",
+                "password": false,
+                "name": "code",
+                "advanced": true,
+                "api_editable": false,
+                "dynamic": true,
+                "info": "",
+                "load_from_db": false,
+                "title_case": false
+              },
+              "days": {
+                "tool_mode": false,
+                "trace_as_metadata": true,
+                "list": false,
+                "list_add_label": "Add More",
+                "override_skip": false,
+                "required": false,
+                "placeholder": "",
+                "show": true,
+                "name": "days",
+                "value": 1,
+                "display_name": "Days",
+                "advanced": false,
+                "api_editable": false,
+                "dynamic": false,
+                "info": "",
+                "title_case": false,
+                "track_in_telemetry": true,
+                "type": "int",
+                "_input_type": "IntInput"
+              }
+            },
+            "description": "The same report as python digest.py for the last N days: submitted (best first), blocked/skipped by reason, after you applied, what needs you.",
+            "icon": "Newspaper",
+            "base_classes": [
+              "JSON"
+            ],
+            "display_name": "Daily Digest",
+            "documentation": "",
+            "minimized": false,
+            "custom_fields": {},
+            "output_types": [],
+            "pinned": false,
+            "conditional_paths": [],
+            "frozen": false,
+            "outputs": [
+              {
+                "types": [
+                  "JSON"
+                ],
+                "selected": "JSON",
+                "name": "digest",
+                "display_name": "Digest",
+                "method": "digest",
+                "value": "__UNDEFINED__",
+                "cache": true,
+                "allows_loop": false,
+                "group_outputs": false,
+                "tool_mode": true
+              }
+            ],
+            "field_order": [
+              "after",
+              "days"
+            ],
+            "beta": false,
+            "legacy": false,
+            "edited": false,
+            "metadata": {},
+            "tool_mode": false
+          },
+          "type": "DailyDigestComponent",
+          "id": "DailyDigest_1",
+          "display_name": "Daily Digest",
+          "description": "The same report as python digest.py for the last N days: submitted (best first), blocked/skipped by reason, after you applied, what needs you."
+        },
+        "id": "DailyDigest_1",
+        "type": "genericNode",
+        "position": {
+          "x": 2050,
+          "y": 0
+        }
+      },
+      {
+        "data": {
+          "node": {
+            "template": {
+              "_type": "Component",
+              "code": {
+                "type": "code",
+                "required": true,
+                "placeholder": "",
+                "list": false,
+                "show": true,
+                "multiline": true,
+                "value": "from __future__ import annotations\nimport copy\nimport json\nimport os\nimport sys\nfrom dataclasses import asdict\nfrom pathlib import Path\nfrom typing import Any\n\n# The project's modules must be importable inside Langflow: start it from the project folder or set AUTO_APPLIER_HOME.\nfor _p in [Path.cwd(), Path(os.environ.get(\"AUTO_APPLIER_HOME\", \".\"))]:\n    if str(_p) not in sys.path:\n        sys.path.insert(0, str(_p))\n\nfrom langflow.custom import Component\nfrom langflow.io import BoolInput, DataInput, DropdownInput, IntInput, Output, StrInput\nfrom langflow.schema import Data\n\nfrom flow_helpers import DAEMON_RUNNING, browser_lock, jobs_of, open_store, outcomes, payload, profile_of, project_config, project_root, state_db_path\n\nclass ApplicationTrackerComponent(Component):\n    \"\"\"After a confirmed application: replied, interview, rejected, offer \u2014 each move and note kept with its date.\"\"\"\n\n    display_name = \"After You Applied\"\n    description = (\"The tracker (python tracker.py). Shows how many applications stand at each stage; give a job id with a stage \"\n                   \"and/or a note to record what happened.\")\n    name = \"ApplicationTrackerComponent\"\n    icon = \"ListChecks\"\n\n    inputs = [\n        StrInput(name=\"job_id\", display_name=\"Job ID (optional)\", value=\"\"),\n        DropdownInput(name=\"stage\", display_name=\"New Stage\", options=[\"(no change)\", \"submitted\", \"replied\", \"interview\", \"rejected\", \"offer\"],\n                      value=\"(no change)\"),\n        StrInput(name=\"note\", display_name=\"Note (optional)\", value=\"\"),\n    ]\n    outputs = [Output(name=\"pipeline\", display_name=\"Pipeline\", method=\"track\")]\n\n    def track(self) -> Data:\n        job_id = str(getattr(self, \"job_id\", \"\") or \"\").strip()\n        stage = str(getattr(self, \"stage\", \"(no change)\") or \"(no change)\")\n        note = str(getattr(self, \"note\", \"\") or \"\").strip()\n        changed = \"\"\n        with open_store() as store:\n            if job_id:\n                try:\n                    if stage != \"(no change)\":\n                        changed = f\"{job_id}: {store.set_lifecycle(job_id, stage, note)} -> {stage}\"\n                    elif note:\n                        store.add_lifecycle_note(job_id, note)\n                        changed = f\"{job_id}: note added\"\n                except ValueError as e:\n                    changed = f\"Not changed: {e}\"\n            counts, recent = store.lifecycle_counts(), store.lifecycle_jobs()[:20]\n        return Data(data={\"changed\": changed, \"counts\": counts, \"recent\": recent})\n\n    def build(self, job_id: str = \"\", stage: str = \"(no change)\", note: str = \"\") -> dict[str, Any]:\n        return _run(self, \"track\", job_id=job_id, stage=stage, note=note)\n",
+                "fileTypes": [],
+                "file_path": "",
+                "password": false,
+                "name": "code",
+                "advanced": true,
+                "api_editable": false,
+                "dynamic": true,
+                "info": "",
+                "load_from_db": false,
+                "title_case": false
+              },
+              "job_id": {
+                "tool_mode": false,
+                "trace_as_metadata": true,
+                "load_from_db": false,
+                "list": false,
+                "list_add_label": "Add More",
+                "override_skip": false,
+                "required": false,
+                "placeholder": "",
+                "show": true,
+                "name": "job_id",
+                "value": "",
+                "display_name": "Job ID (optional)",
+                "advanced": false,
+                "api_editable": false,
+                "dynamic": false,
+                "info": "",
+                "title_case": false,
+                "track_in_telemetry": false,
+                "type": "str",
+                "_input_type": "StrInput"
+              },
+              "note": {
+                "tool_mode": false,
+                "trace_as_metadata": true,
+                "load_from_db": false,
+                "list": false,
+                "list_add_label": "Add More",
+                "override_skip": false,
+                "required": false,
+                "placeholder": "",
+                "show": true,
+                "name": "note",
+                "value": "",
+                "display_name": "Note (optional)",
+                "advanced": false,
+                "api_editable": false,
+                "dynamic": false,
+                "info": "",
+                "title_case": false,
+                "track_in_telemetry": false,
+                "type": "str",
+                "_input_type": "StrInput"
+              },
+              "stage": {
+                "tool_mode": false,
+                "trace_as_metadata": true,
+                "options": [
+                  "(no change)",
+                  "submitted",
+                  "replied",
+                  "interview",
+                  "rejected",
+                  "offer"
+                ],
+                "options_metadata": [],
+                "combobox": false,
+                "dialog_inputs": {},
+                "toggle": false,
+                "override_skip": false,
+                "required": false,
+                "placeholder": "",
+                "show": true,
+                "name": "stage",
+                "value": "(no change)",
+                "display_name": "New Stage",
+                "advanced": false,
+                "api_editable": false,
+                "dynamic": false,
+                "info": "",
+                "title_case": false,
+                "track_in_telemetry": true,
+                "external_options": {},
+                "type": "str",
+                "_input_type": "DropdownInput"
+              }
+            },
+            "description": "The tracker (python tracker.py). Shows how many applications stand at each stage; give a job id with a stage and/or a note to record what happened.",
+            "icon": "ListChecks",
+            "base_classes": [
+              "JSON"
+            ],
+            "display_name": "After You Applied",
+            "documentation": "",
+            "minimized": false,
+            "custom_fields": {},
+            "output_types": [],
+            "pinned": false,
+            "conditional_paths": [],
+            "frozen": false,
+            "outputs": [
+              {
+                "types": [
+                  "JSON"
+                ],
+                "selected": "JSON",
+                "name": "pipeline",
+                "display_name": "Pipeline",
+                "method": "track",
+                "value": "__UNDEFINED__",
+                "cache": true,
+                "allows_loop": false,
+                "group_outputs": false,
+                "tool_mode": true
+              }
+            ],
+            "field_order": [
+              "job_id",
+              "stage",
+              "note"
+            ],
+            "beta": false,
+            "legacy": false,
+            "edited": false,
+            "metadata": {},
+            "tool_mode": false
+          },
+          "type": "ApplicationTrackerComponent",
+          "id": "Tracker_1",
+          "display_name": "After You Applied",
+          "description": "The tracker (python tracker.py). Shows how many applications stand at each stage; give a job id with a stage and/or a note to record what happened."
+        },
+        "id": "Tracker_1",
+        "type": "genericNode",
+        "position": {
+          "x": 2050,
+          "y": 380
+        }
+      },
+      {
+        "data": {
+          "node": {
+            "template": {
+              "_type": "Component",
+              "code": {
+                "type": "code",
+                "required": true,
+                "placeholder": "",
+                "list": false,
+                "show": true,
+                "multiline": true,
+                "value": "from __future__ import annotations\nimport copy\nimport json\nimport os\nimport sys\nfrom dataclasses import asdict\nfrom pathlib import Path\nfrom typing import Any\n\n# The project's modules must be importable inside Langflow: start it from the project folder or set AUTO_APPLIER_HOME.\nfor _p in [Path.cwd(), Path(os.environ.get(\"AUTO_APPLIER_HOME\", \".\"))]:\n    if str(_p) not in sys.path:\n        sys.path.insert(0, str(_p))\n\nfrom langflow.custom import Component\nfrom langflow.io import BoolInput, DataInput, DropdownInput, IntInput, Output, StrInput\nfrom langflow.schema import Data\n\nfrom flow_helpers import DAEMON_RUNNING, browser_lock, jobs_of, open_store, outcomes, payload, profile_of, project_config, project_root, state_db_path\n\nclass OutreachQueueComponent(Component):\n    \"\"\"Recruiter messages drafted after confirmed applications, waiting for your OK (nothing is sent without it).\"\"\"\n\n    display_name = \"Recruiter Outreach Queue\"\n    description = \"Drafted recruiter messages awaiting your OK. Approve or reject: python outreach_queue.py approve|reject <id>, or gui.bat.\"\n    name = \"OutreachQueueComponent\"\n    icon = \"Mail\"\n\n    inputs = []\n    outputs = [Output(name=\"drafts\", display_name=\"Drafts\", method=\"drafts\")]\n\n    def drafts(self) -> Data:\n        with open_store() as store:\n            rows = store.outreach_queue_rows(\"awaiting\")\n        return Data(data={\"count\": len(rows), \"drafts\": [\n            {\"id\": r[\"id\"], \"recruiter\": r.get(\"recruiter_name\"), \"company\": r.get(\"company\"), \"job\": r.get(\"job_title\"),\n             \"message\": str(r.get(\"message_text\") or \"\")[:400]} for r in rows],\n            \"commands\": [\"python outreach_queue.py list\", \"python outreach_queue.py approve <id>\", \"python outreach_queue.py reject <id>\"]})\n\n    def build(self) -> dict[str, Any]:\n        return _run(self, \"drafts\")\n",
+                "fileTypes": [],
+                "file_path": "",
+                "password": false,
+                "name": "code",
+                "advanced": true,
+                "api_editable": false,
+                "dynamic": true,
+                "info": "",
+                "load_from_db": false,
+                "title_case": false
+              }
+            },
+            "description": "Drafted recruiter messages awaiting your OK. Approve or reject: python outreach_queue.py approve|reject <id>, or gui.bat.",
+            "icon": "Mail",
+            "base_classes": [
+              "JSON"
+            ],
+            "display_name": "Recruiter Outreach Queue",
+            "documentation": "",
+            "minimized": false,
+            "custom_fields": {},
+            "output_types": [],
+            "pinned": false,
+            "conditional_paths": [],
+            "frozen": false,
+            "outputs": [
+              {
+                "types": [
+                  "JSON"
+                ],
+                "selected": "JSON",
+                "name": "drafts",
+                "display_name": "Drafts",
+                "method": "drafts",
+                "value": "__UNDEFINED__",
+                "cache": true,
+                "allows_loop": false,
+                "group_outputs": false,
+                "tool_mode": true
+              }
+            ],
+            "field_order": [],
+            "beta": false,
+            "legacy": false,
+            "edited": false,
+            "metadata": {},
+            "tool_mode": false
+          },
+          "type": "OutreachQueueComponent",
+          "id": "Outreach_1",
+          "display_name": "Recruiter Outreach Queue",
+          "description": "Drafted recruiter messages awaiting your OK. Approve or reject: python outreach_queue.py approve|reject <id>, or gui.bat."
+        },
+        "id": "Outreach_1",
+        "type": "genericNode",
+        "position": {
+          "x": 2050,
+          "y": 760
+        }
+      },
+      {
+        "data": {
+          "node": {
+            "template": {
+              "_type": "Component",
+              "code": {
+                "type": "code",
+                "required": true,
+                "placeholder": "",
+                "list": false,
+                "show": true,
+                "multiline": true,
+                "value": "from __future__ import annotations\nimport copy\nimport json\nimport os\nimport sys\nfrom dataclasses import asdict\nfrom pathlib import Path\nfrom typing import Any\n\n# The project's modules must be importable inside Langflow: start it from the project folder or set AUTO_APPLIER_HOME.\nfor _p in [Path.cwd(), Path(os.environ.get(\"AUTO_APPLIER_HOME\", \".\"))]:\n    if str(_p) not in sys.path:\n        sys.path.insert(0, str(_p))\n\nfrom langflow.custom import Component\nfrom langflow.io import BoolInput, DataInput, DropdownInput, IntInput, Output, StrInput\nfrom langflow.schema import Data\n\nfrom flow_helpers import DAEMON_RUNNING, browser_lock, jobs_of, open_store, outcomes, payload, profile_of, project_config, project_root, state_db_path\n\nclass ReusablePathsComponent(Component):\n    \"\"\"The application paths remembered per site, and how often each site changed under them.\"\"\"\n\n    display_name = \"Reusable Paths\"\n    description = (\"Step sequences that ended in a confirmed submission, per ATS and employer, replayed first next time without the \"\n                   \"model. drift = times the site no longer matched. Never a submit or anything from the page as code.\")\n    name = \"ReusablePathsComponent\"\n    icon = \"Route\"\n\n    inputs = []\n    outputs = [Output(name=\"paths\", display_name=\"Paths\", method=\"paths\")]\n\n    def paths(self) -> Data:\n        with open_store() as store:\n            rows = store.conn.execute(\"SELECT signature, steps, success_count, drift_count, last_verified_at FROM site_paths \"\n                                      \"ORDER BY last_verified_at DESC\").fetchall()\n        return Data(data={\"count\": len(rows), \"paths\": [\n            {\"site\": r[\"signature\"], \"steps\": len(json.loads(r[\"steps\"] or \"[]\")), \"confirmed\": r[\"success_count\"],\n             \"drift\": r[\"drift_count\"], \"last_confirmed\": r[\"last_verified_at\"]} for r in rows]})\n\n    def build(self) -> dict[str, Any]:\n        return _run(self, \"paths\")\n",
+                "fileTypes": [],
+                "file_path": "",
+                "password": false,
+                "name": "code",
+                "advanced": true,
+                "api_editable": false,
+                "dynamic": true,
+                "info": "",
+                "load_from_db": false,
+                "title_case": false
+              }
+            },
+            "description": "Step sequences that ended in a confirmed submission, per ATS and employer, replayed first next time without the model. drift = times the site no longer matched. Never a submit or anything from the page as code.",
+            "icon": "Route",
+            "base_classes": [
+              "JSON"
+            ],
+            "display_name": "Reusable Paths",
+            "documentation": "",
+            "minimized": false,
+            "custom_fields": {},
+            "output_types": [],
+            "pinned": false,
+            "conditional_paths": [],
+            "frozen": false,
+            "outputs": [
+              {
+                "types": [
+                  "JSON"
+                ],
+                "selected": "JSON",
+                "name": "paths",
+                "display_name": "Paths",
+                "method": "paths",
+                "value": "__UNDEFINED__",
+                "cache": true,
+                "allows_loop": false,
+                "group_outputs": false,
+                "tool_mode": true
+              }
+            ],
+            "field_order": [],
+            "beta": false,
+            "legacy": false,
+            "edited": false,
+            "metadata": {},
+            "tool_mode": false
+          },
+          "type": "ReusablePathsComponent",
+          "id": "ReusablePaths_1",
+          "display_name": "Reusable Paths",
+          "description": "Step sequences that ended in a confirmed submission, per ATS and employer, replayed first next time without the model. drift = times the site no longer matched. Never a submit or anything from the page as code."
+        },
+        "id": "ReusablePaths_1",
+        "type": "genericNode",
+        "position": {
+          "x": 2450,
+          "y": 0
+        }
+      },
+      {
+        "data": {
+          "node": {
+            "template": {
+              "_type": "Component",
+              "code": {
+                "type": "code",
+                "required": true,
+                "placeholder": "",
+                "list": false,
+                "show": true,
+                "multiline": true,
+                "value": "from __future__ import annotations\nimport copy\nimport json\nimport os\nimport sys\nfrom dataclasses import asdict\nfrom pathlib import Path\nfrom typing import Any\n\n# The project's modules must be importable inside Langflow: start it from the project folder or set AUTO_APPLIER_HOME.\nfor _p in [Path.cwd(), Path(os.environ.get(\"AUTO_APPLIER_HOME\", \".\"))]:\n    if str(_p) not in sys.path:\n        sys.path.insert(0, str(_p))\n\nfrom langflow.custom import Component\nfrom langflow.io import BoolInput, DataInput, DropdownInput, IntInput, Output, StrInput\nfrom langflow.schema import Data\n\nfrom flow_helpers import DAEMON_RUNNING, browser_lock, jobs_of, open_store, outcomes, payload, profile_of, project_config, project_root, state_db_path\n\nclass StateMonitorComponent(Component):\n    \"\"\"Counts across the whole database: jobs, application outcomes, the after-apply pipeline, outreach, recent runs.\"\"\"\n\n    display_name = \"Application Metrics\"\n    description = \"Totals from state.db: jobs, applications by outcome, the after-apply pipeline, outreach drafts, the latest runs.\"\n    name = \"StateMonitorComponent\"\n    icon = \"Activity\"\n\n    inputs = []\n    outputs = [Output(name=\"metrics\", display_name=\"Metrics Data\", method=\"get_metrics\")]\n\n    def get_metrics(self) -> Data:\n        with open_store() as store:\n            q = store.conn.execute\n            by_status = {r[0]: r[1] for r in q(\"SELECT status, COUNT(*) FROM applications GROUP BY status\")}\n            outreach = {r[0]: r[1] for r in q(\"SELECT state, COUNT(*) FROM outreach_queue GROUP BY state\")}\n            runs = [dict(r) for r in q(\"SELECT id, stage, status, started_at, finished_at FROM runs ORDER BY id DESC LIMIT 5\")]\n            data = {\n                \"total_jobs\": q(\"SELECT COUNT(*) FROM jobs\").fetchone()[0],\n                \"submitted\": by_status.get(\"submitted\", 0), \"unconfirmed\": by_status.get(\"unconfirmed\", 0),\n                \"needs_review\": by_status.get(\"needs_review\", 0), \"failed\": by_status.get(\"failed\", 0),\n                \"skipped\": by_status.get(\"skipped\", 0), \"applications_by_status\": by_status,\n                \"after_you_applied\": store.lifecycle_counts(), \"outreach_by_state\": outreach, \"recent_runs\": runs,\n            }\n        return Data(data=data)\n\n    def build(self) -> dict[str, Any]:\n        return _run(self, \"get_metrics\")\n",
+                "fileTypes": [],
+                "file_path": "",
+                "password": false,
+                "name": "code",
+                "advanced": true,
+                "api_editable": false,
+                "dynamic": true,
+                "info": "",
+                "load_from_db": false,
+                "title_case": false
+              }
+            },
+            "description": "Totals from state.db: jobs, applications by outcome, the after-apply pipeline, outreach drafts, the latest runs.",
+            "icon": "Activity",
             "base_classes": [
               "JSON"
             ],
@@ -635,33 +1553,32 @@
             "legacy": false,
             "edited": false,
             "metadata": {},
-            "tool_mode": false,
-            "icon": "Activity"
+            "tool_mode": false
           },
           "type": "StateMonitorComponent",
           "id": "StateMonitor_1",
           "display_name": "Application Metrics",
-          "description": "Queries state.db for application counts, runs, and success metrics."
+          "description": "Totals from state.db: jobs, applications by outcome, the after-apply pipeline, outreach drafts, the latest runs."
         },
         "id": "StateMonitor_1",
         "type": "genericNode",
         "position": {
-          "x": 800,
-          "y": 450
+          "x": 2450,
+          "y": 380
         }
       }
     ],
     "edges": [
       {
-        "id": "reactflow__edge-JobScraper_1-JobFilter_1",
-        "source": "JobScraper_1",
+        "id": "reactflow__edge-JobDiscovery_1-jobs-JobFilter_1-jobs_data",
+        "source": "JobDiscovery_1",
         "target": "JobFilter_1",
-        "sourceHandle": "{\"dataType\": \"JSON\", \"id\": \"JobScraper_1\", \"name\": \"jobs\", \"output_types\": [\"JSON\"]}",
-        "targetHandle": "{\"fieldName\": \"jobs_data\", \"id\": \"JobFilter_1\", \"inputTypes\": [\"JSON\"], \"type\": \"other\"}",
+        "sourceHandle": "{\"dataType\": \"JobDiscoveryComponent\", \"id\": \"JobDiscovery_1\", \"name\": \"jobs\", \"output_types\": [\"JSON\"]}",
+        "targetHandle": "{\"fieldName\": \"jobs_data\", \"id\": \"JobFilter_1\", \"inputTypes\": [\"Data\", \"JSON\"], \"type\": \"other\"}",
         "data": {
           "sourceHandle": {
-            "dataType": "JSON",
-            "id": "JobScraper_1",
+            "dataType": "JobDiscoveryComponent",
+            "id": "JobDiscovery_1",
             "name": "jobs",
             "output_types": [
               "JSON"
@@ -671,6 +1588,7 @@
             "fieldName": "jobs_data",
             "id": "JobFilter_1",
             "inputTypes": [
+              "Data",
               "JSON"
             ],
             "type": "other"
@@ -678,14 +1596,14 @@
         }
       },
       {
-        "id": "reactflow__edge-CandidateProfile_1-JobFilter_1",
+        "id": "reactflow__edge-CandidateProfile_1-profile-JobFilter_1-profile_data",
         "source": "CandidateProfile_1",
         "target": "JobFilter_1",
-        "sourceHandle": "{\"dataType\": \"JSON\", \"id\": \"CandidateProfile_1\", \"name\": \"profile\", \"output_types\": [\"JSON\"]}",
-        "targetHandle": "{\"fieldName\": \"profile_data\", \"id\": \"JobFilter_1\", \"inputTypes\": [\"JSON\"], \"type\": \"other\"}",
+        "sourceHandle": "{\"dataType\": \"CandidateProfileComponent\", \"id\": \"CandidateProfile_1\", \"name\": \"profile\", \"output_types\": [\"JSON\"]}",
+        "targetHandle": "{\"fieldName\": \"profile_data\", \"id\": \"JobFilter_1\", \"inputTypes\": [\"Data\", \"JSON\"], \"type\": \"other\"}",
         "data": {
           "sourceHandle": {
-            "dataType": "JSON",
+            "dataType": "CandidateProfileComponent",
             "id": "CandidateProfile_1",
             "name": "profile",
             "output_types": [
@@ -696,6 +1614,7 @@
             "fieldName": "profile_data",
             "id": "JobFilter_1",
             "inputTypes": [
+              "Data",
               "JSON"
             ],
             "type": "other"
@@ -703,14 +1622,14 @@
         }
       },
       {
-        "id": "reactflow__edge-JobFilter_1-AutoApplier_1",
+        "id": "reactflow__edge-JobFilter_1-filtered_jobs-AutoApplier_1-filtered_jobs_data",
         "source": "JobFilter_1",
         "target": "AutoApplier_1",
-        "sourceHandle": "{\"dataType\": \"JSON\", \"id\": \"JobFilter_1\", \"name\": \"filtered_jobs\", \"output_types\": [\"JSON\"]}",
-        "targetHandle": "{\"fieldName\": \"filtered_jobs_data\", \"id\": \"AutoApplier_1\", \"inputTypes\": [\"JSON\"], \"type\": \"other\"}",
+        "sourceHandle": "{\"dataType\": \"JobFilterComponent\", \"id\": \"JobFilter_1\", \"name\": \"filtered_jobs\", \"output_types\": [\"JSON\"]}",
+        "targetHandle": "{\"fieldName\": \"filtered_jobs_data\", \"id\": \"AutoApplier_1\", \"inputTypes\": [\"Data\", \"JSON\"], \"type\": \"other\"}",
         "data": {
           "sourceHandle": {
-            "dataType": "JSON",
+            "dataType": "JobFilterComponent",
             "id": "JobFilter_1",
             "name": "filtered_jobs",
             "output_types": [
@@ -721,6 +1640,7 @@
             "fieldName": "filtered_jobs_data",
             "id": "AutoApplier_1",
             "inputTypes": [
+              "Data",
               "JSON"
             ],
             "type": "other"
@@ -728,14 +1648,14 @@
         }
       },
       {
-        "id": "reactflow__edge-CandidateProfile_1-AutoApplier_1",
+        "id": "reactflow__edge-CandidateProfile_1-profile-AutoApplier_1-profile_data",
         "source": "CandidateProfile_1",
         "target": "AutoApplier_1",
-        "sourceHandle": "{\"dataType\": \"JSON\", \"id\": \"CandidateProfile_1\", \"name\": \"profile\", \"output_types\": [\"JSON\"]}",
-        "targetHandle": "{\"fieldName\": \"profile_data\", \"id\": \"AutoApplier_1\", \"inputTypes\": [\"JSON\"], \"type\": \"other\"}",
+        "sourceHandle": "{\"dataType\": \"CandidateProfileComponent\", \"id\": \"CandidateProfile_1\", \"name\": \"profile\", \"output_types\": [\"JSON\"]}",
+        "targetHandle": "{\"fieldName\": \"profile_data\", \"id\": \"AutoApplier_1\", \"inputTypes\": [\"Data\", \"JSON\"], \"type\": \"other\"}",
         "data": {
           "sourceHandle": {
-            "dataType": "JSON",
+            "dataType": "CandidateProfileComponent",
             "id": "CandidateProfile_1",
             "name": "profile",
             "output_types": [
@@ -746,6 +1666,111 @@
             "fieldName": "profile_data",
             "id": "AutoApplier_1",
             "inputTypes": [
+              "Data",
+              "JSON"
+            ],
+            "type": "other"
+          }
+        }
+      },
+      {
+        "id": "reactflow__edge-Recovery_1-report-AutoApplier_1-after_recovery",
+        "source": "Recovery_1",
+        "target": "AutoApplier_1",
+        "sourceHandle": "{\"dataType\": \"InterruptedApplicationsComponent\", \"id\": \"Recovery_1\", \"name\": \"report\", \"output_types\": [\"JSON\"]}",
+        "targetHandle": "{\"fieldName\": \"after_recovery\", \"id\": \"AutoApplier_1\", \"inputTypes\": [\"Data\", \"JSON\"], \"type\": \"other\"}",
+        "data": {
+          "sourceHandle": {
+            "dataType": "InterruptedApplicationsComponent",
+            "id": "Recovery_1",
+            "name": "report",
+            "output_types": [
+              "JSON"
+            ]
+          },
+          "targetHandle": {
+            "fieldName": "after_recovery",
+            "id": "AutoApplier_1",
+            "inputTypes": [
+              "Data",
+              "JSON"
+            ],
+            "type": "other"
+          }
+        }
+      },
+      {
+        "id": "reactflow__edge-AutoApplier_1-application_results-SecondLook_1-after",
+        "source": "AutoApplier_1",
+        "target": "SecondLook_1",
+        "sourceHandle": "{\"dataType\": \"AutoApplierComponent\", \"id\": \"AutoApplier_1\", \"name\": \"application_results\", \"output_types\": [\"JSON\"]}",
+        "targetHandle": "{\"fieldName\": \"after\", \"id\": \"SecondLook_1\", \"inputTypes\": [\"Data\", \"JSON\"], \"type\": \"other\"}",
+        "data": {
+          "sourceHandle": {
+            "dataType": "AutoApplierComponent",
+            "id": "AutoApplier_1",
+            "name": "application_results",
+            "output_types": [
+              "JSON"
+            ]
+          },
+          "targetHandle": {
+            "fieldName": "after",
+            "id": "SecondLook_1",
+            "inputTypes": [
+              "Data",
+              "JSON"
+            ],
+            "type": "other"
+          }
+        }
+      },
+      {
+        "id": "reactflow__edge-AutoApplier_1-application_results-NeedsYou_1-after",
+        "source": "AutoApplier_1",
+        "target": "NeedsYou_1",
+        "sourceHandle": "{\"dataType\": \"AutoApplierComponent\", \"id\": \"AutoApplier_1\", \"name\": \"application_results\", \"output_types\": [\"JSON\"]}",
+        "targetHandle": "{\"fieldName\": \"after\", \"id\": \"NeedsYou_1\", \"inputTypes\": [\"Data\", \"JSON\"], \"type\": \"other\"}",
+        "data": {
+          "sourceHandle": {
+            "dataType": "AutoApplierComponent",
+            "id": "AutoApplier_1",
+            "name": "application_results",
+            "output_types": [
+              "JSON"
+            ]
+          },
+          "targetHandle": {
+            "fieldName": "after",
+            "id": "NeedsYou_1",
+            "inputTypes": [
+              "Data",
+              "JSON"
+            ],
+            "type": "other"
+          }
+        }
+      },
+      {
+        "id": "reactflow__edge-SecondLook_1-report-DailyDigest_1-after",
+        "source": "SecondLook_1",
+        "target": "DailyDigest_1",
+        "sourceHandle": "{\"dataType\": \"SecondLookComponent\", \"id\": \"SecondLook_1\", \"name\": \"report\", \"output_types\": [\"JSON\"]}",
+        "targetHandle": "{\"fieldName\": \"after\", \"id\": \"DailyDigest_1\", \"inputTypes\": [\"Data\", \"JSON\"], \"type\": \"other\"}",
+        "data": {
+          "sourceHandle": {
+            "dataType": "SecondLookComponent",
+            "id": "SecondLook_1",
+            "name": "report",
+            "output_types": [
+              "JSON"
+            ]
+          },
+          "targetHandle": {
+            "fieldName": "after",
+            "id": "DailyDigest_1",
+            "inputTypes": [
+              "Data",
               "JSON"
             ],
             "type": "other"
@@ -756,7 +1781,7 @@
     "viewport": {
       "x": 0,
       "y": 0,
-      "zoom": 1
+      "zoom": 0.55
     }
   }
 }
