@@ -74,6 +74,8 @@ CREATE TABLE IF NOT EXISTS jobs (
                       CHECK (status IN ('pending','in_progress','submitted','failed','duplicate','skipped','unconfirmed')),
     created_at        TEXT NOT NULL,
     updated_at        TEXT NOT NULL,
+    priority          REAL,               -- composite queue priority 0..1 (skills + location/work mode + salary floor); NULL on old rows
+    rank_explanation  TEXT,               -- "High priority: matches 6/7 skills (...), remote (US), meets $60k floor"
     UNIQUE(company_norm, apply_url_canon)
 );
 CREATE INDEX IF NOT EXISTS idx_jobs_status   ON jobs(status);

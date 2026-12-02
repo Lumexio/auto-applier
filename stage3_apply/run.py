@@ -37,7 +37,8 @@ from .ratelimit import RateLimiter, extract_domain
 
 import limits
 from agent import DEFAULT_AGENT_CFG
-from stage2_filter.location import DEFAULT_LOCATION_CFG, candidate_from, location_verdict, prioritize
+from stage2_filter.location import DEFAULT_LOCATION_CFG, candidate_from, location_verdict
+from stage2_filter.priority import queue_order
 
 VALID_MODES = ("dry_run", "assisted", "autonomous")
 
@@ -725,7 +726,7 @@ def stage3_run(
             print(f"[Stage 3] Could not re-check the parked questions ({type(e).__name__}: {e}).")
     location_cfg = {**DEFAULT_LOCATION_CFG, **((cfg.get("stage2") or {}).get("location") or {})}
     candidate = candidate_from(facts, profile) if location_cfg["enabled"] else None
-    jobs = prioritize(jobs, location_cfg)            # stage2.location.preferred first (the queue comes out of the database by score only)
+    jobs = queue_order(jobs, location_cfg)           # stage2.location.preferred first, then highest composite priority (whoever built the list)
     fit_gate = None
     if fit_cfg["enabled"]:
         fit_gate = build_fit_gate(

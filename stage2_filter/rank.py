@@ -13,8 +13,9 @@ from limits import daily_cap
 
 from .dedupe import dedupe
 from .filters import is_excluded, is_expired, is_scam, salary_ok
-from .location import DEFAULT_LOCATION_CFG, candidate_from, location_verdict, prioritize
+from .location import DEFAULT_LOCATION_CFG, candidate_from, location_verdict
 from .normalize import normalize_job
+from .priority import priority_for, queue_order
 from .relevance import score_with_reason, title_relevance
 
 MAX_LOCATION_EXAMPLES = 25      # how many dropped postings (and why) a run remembers, so a wrong drop can be spotted in the log
@@ -141,8 +142,11 @@ def stage2_run(
         scored.append(job)
     deduped_jobs = scored
 
-    deduped_jobs.sort(key=lambda j: j["score"], reverse=True)
-    deduped_jobs = prioritize(deduped_jobs, location_cfg)            # preferred countries first (stage2.location.preferred), best score first within each
+    # Composite priority (skills + location/work mode + salary floor) with a plain-language explanation for every queued job
+    priority_cfg = stage2_cfg.get("priority") or {}
+    for job in deduped_jobs:
+        job["priority"], job["rank_explanation"] = priority_for(job, profile, location_cfg, priority_cfg)
+    deduped_jobs = queue_order(deduped_jobs, location_cfg)          # preferred countries first (stage2.location.preferred), best priority first within each
 
     # Cap by daily limit * safety factor; with no daily cap (limits.py) every qualified job goes on to stage 3
     max_daily = daily_cap(profile, cfg.get("stage3", {}))

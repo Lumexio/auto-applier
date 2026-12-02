@@ -103,6 +103,9 @@ class StateStore:
         ("pending_questions", "proposal_verified", "INTEGER NOT NULL DEFAULT 0", None),
         ("pending_questions", "proposal_note", "TEXT", None),
         ("pending_questions", "proposal_scope", "TEXT NOT NULL DEFAULT ''", None),
+        # Jobs queued before the composite priority existed keep their old order: priority starts as the skill score.
+        ("jobs", "priority", "REAL", "UPDATE jobs SET priority = score"),
+        ("jobs", "rank_explanation", "TEXT", None),
     )
 
     def _migrate(self) -> None:
@@ -254,9 +257,10 @@ class StateStore:
             INSERT INTO jobs(
                 id, run_id, title, company, company_norm, location, remote, url,
                 apply_url, apply_url_canon, posted_at, description, salary_min,
-                salary_max, currency, source, score, reason, ats, status, created_at, updated_at
+                salary_max, currency, source, score, reason, ats, status, created_at, updated_at,
+                priority, rank_explanation
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(id) DO UPDATE SET
                 run_id          = excluded.run_id,
                 title           = excluded.title,
@@ -276,7 +280,9 @@ class StateStore:
                 score           = excluded.score,
                 reason          = excluded.reason,
                 ats             = coalesce(excluded.ats, jobs.ats),
-                updated_at      = excluded.updated_at
+                updated_at      = excluded.updated_at,
+                priority        = excluded.priority,
+                rank_explanation = excluded.rank_explanation      -- always paired with the priority it explains
             """,
             (
                 job["id"],
@@ -295,18 +301,21 @@ class StateStore:
                 job.get("salary_max"),
                 job.get("currency", "USD"),
                 job.get("source", "unknown"),
-                float(job.get("score", 0.0)),
+                float(job.get("score") or 0.0),
                 job.get("reason"),
                 job.get("ats"),
                 job.get("status", "pending"),
                 now,
                 now,
+                float(job["priority"]) if isinstance(job.get("priority"), (int, float)) else float(job.get("score") or 0.0),
+                job.get("rank_explanation"),
             ),
         )
         self.conn.commit()
 
     def get_pending_jobs(self) -> list[dict[str, Any]]:
-        cur = self.conn.execute("SELECT * FROM jobs WHERE status = 'pending' ORDER BY score DESC")
+        """Pending jobs, highest composite priority first (skill score breaks ties)."""
+        cur = self.conn.execute("SELECT * FROM jobs WHERE status = 'pending' ORDER BY COALESCE(priority, score) DESC, score DESC")
         return [dict(row) for row in cur.fetchall()]
 
     def is_already_submitted(self, apply_url: str, max_attempts: int = DEFAULT_MAX_ATTEMPTS) -> bool:
