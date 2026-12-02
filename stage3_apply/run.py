@@ -26,6 +26,7 @@ from .ats_handlers import (
     FallbackHandler,
     FitDisputed,
     LoginRequired,
+    ManualStepRequired,
     NeedsHumanInput,
     NotAFit,
     PostingClosed,
@@ -930,6 +931,13 @@ def stage3_run(
                     _save_failure_evidence(session, app_dir, "captcha", e)
                     if tx:
                         tx.mark("skipped", ats=handler.name, error=f"CAPTCHA encountered: {e}"[:300])
+                except ManualStepRequired as e:
+                    # A verification code sent to your email, a new account to create: only you can do it. It waits for you (never
+                    # retried blindly), with the exact obstacle as its reason and the page it showed.
+                    print(f"[Stage 3] {job['title']} @ {job['company']}: {e}. Parked for you.")
+                    _save_failure_evidence(session, app_dir, e.error_code, e)
+                    if tx:
+                        tx.mark("needs_review", ats=handler.name, error=str(e)[:300], error_code=e.error_code)
                 except LoginRequired as e:
                     print(f"[Stage 3] Login required for {job['title']} @ {job['company']}. Marking skipped.")
                     _save_failure_evidence(session, app_dir, "login", e)
@@ -985,7 +993,8 @@ def stage3_run(
                     may_have_submitted = submit_attempted and not isinstance(e, UnsupportedForm)
                     _save_failure_evidence(session, app_dir, "unconfirmed" if may_have_submitted else "failed", e)
                     if tx:
-                        tx.mark("unconfirmed" if may_have_submitted else "failed", ats=handler.name, error=str(e))
+                        tx.mark("unconfirmed" if may_have_submitted else "failed", ats=handler.name, error=str(e),
+                                error_code=None if may_have_submitted else getattr(e, "error_code", None))   # LimitReached: "limit"
                 finally:
                     session.before_advance = None
                     if tx_ctx:

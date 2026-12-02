@@ -18,7 +18,9 @@ from .base import (
     BaseHandler,
     CaptchaEncountered,
     DuplicateApplication,
+    LimitReached,
     LoginRequired,
+    ManualStepRequired,
     NeedsHumanInput,
     PostingClosed,
     PreparedForm,
@@ -78,6 +80,12 @@ class AgentHandler(BaseHandler):
             return CaptchaEncountered(reason)
         if stop.kind == "login":
             return LoginRequired(reason)
+        if stop.kind == "verification":
+            return ManualStepRequired("verification_code", reason)
+        if stop.kind == "account":
+            return ManualStepRequired("account_required", reason)
+        if stop.kind == "budget":
+            return LimitReached(reason)
         if stop.kind == "needs_input":
             if stop.reason.startswith(("the form shows errors:", "the site rejected the last step:")):
                 return UnsupportedForm(reason)
@@ -117,7 +125,7 @@ class AgentHandler(BaseHandler):
             fresh = [e for e in snap.errors if e not in self._errors_before]
             if fresh:
                 return False, "form rejected the submit: " + "; ".join(fresh[:3])
-            if snap.page_type in ("closed", "already_applied", "login", "captcha"):
+            if snap.page_type in ("closed", "already_applied", "login", "captcha", "email_verification", "account_creation"):
                 seen = f" ({snap.captcha_detail})" if snap.page_type == "captcha" and snap.captcha_detail else ""
                 return None, f"after submitting, the page became: {snap.page_type}{seen}"
             self.session.wait_for_timeout(500)

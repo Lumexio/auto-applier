@@ -291,10 +291,37 @@ _CLOSED = re.compile(
 )
 _ALREADY = re.compile(r"(you('ve| have) )?already (applied|submitted)|duplicate application", re.IGNORECASE)
 _LOGIN_TEXT = re.compile(r"(sign|log) in to (continue|apply|your account)|create an account to apply|please (sign|log) in|sign in or create", re.IGNORECASE)
+# The page asks for a CODE the site just sent to your email or phone: only you can supply it. Only phrases that say a code was sent
+# or must be entered (a "verification", "security", "one-time" or "N-digit" one): not a posting that says candidates "are sent a link
+# to a coding test", a hint asking you to "verify your email address is correct", or a referral code field. classify_page also
+# requires a short page with no Apply button and no email field of its own.
+_VERIFY_CODE = re.compile(
+    r"\b(we('ve| have)?|has been|was|have been) (just )?(sent|emailed|texted) (you )?an? (\d+[- ]digit )?(verification |security |confirmation |one[- ]time )?code\b|"
+    r"\benter the (\d+[- ]digit |verification |security |confirmation |one[- ]time )+code\b|"
+    r"\bcheck your (email|inbox) for (a|the|your) (\d+[- ]digit )?(verification |security |one[- ]time )?code\b|"
+    r"\b(verification|security|one[- ]time) code (was|has been) sent\b|"
+    r"\bverify your email( address)? (to continue|to apply|before (you )?continu\w*)",
+    re.IGNORECASE,
+)
+_VERIFY_MAX_TEXT = 2000           # a verification screen is short; a long page with such a phrase is a posting or a form that mentions it
+# Signing UP: a password to choose AND confirm (two password fields), not signing in. Only you should create accounts in your name.
+_SIGN_UP = re.compile(r"\bconfirm (your |the )?(new )?password\b|\bre-?enter (your |the )?(new )?password\b|\brepeat (your |the )?(new )?password\b",
+                      re.IGNORECASE)
+
+
+def _asks_for_verification_code(snap: "PageSnapshot") -> bool:
+    if len(snap.text) > _VERIFY_MAX_TEXT or not _VERIFY_CODE.search(snap.text):
+        return False
+    if any(a.category == "apply" for a in snap.actions):
+        return False                                       # a job page that merely describes the hiring process
+    if len(snap.questions) > 2 or any(q.input_type == "email" or "email" in q.label.lower() for q in snap.questions):
+        return False                                       # a form step (it asks for your email; it does not want a code from it)
+    return True
 
 
 def classify_page(snap: PageSnapshot) -> str:
-    """confirmed | already_applied | closed | captcha | login | form | job_page | unknown  (first match wins)."""
+    """confirmed | already_applied | closed | captcha | email_verification | account_creation | login | form | job_page | unknown
+    (first match wins)."""
     text = snap.text
     if snap.captcha:
         return "captcha"
@@ -305,6 +332,10 @@ def classify_page(snap: PageSnapshot) -> str:
         return "already_applied"
     if _CLOSED.search(text) or re.search(r"\b404\b|not found", snap.title, re.IGNORECASE):
         return "closed"
+    if _asks_for_verification_code(snap):
+        return "email_verification"
+    if snap.password and _SIGN_UP.search(text):
+        return "account_creation"
     if snap.password or (_LOGIN_TEXT.search(text) and len(snap.questions) <= 2):
         return "login"
     if has_form:

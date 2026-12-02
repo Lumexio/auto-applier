@@ -172,7 +172,10 @@ agent:
   takeover: true                 # a handler that finds nothing it knows how to do (LinkedIn "no apply button") hands the page to the agent instead of failing
   skills: true                   # on a page it does not recognise the agent loads the best-matching procedure from skills/ (yours: me/skills/<name>/SKILL.md)
   max_steps: 30                 # pages / clicks one application may take before the agent gives up
-  max_seconds: 360               # wall-clock limit for walking one application
+  max_retries_per_step: 2        # forward clicks on a page that keeps coming back (each a different button; one button is never pressed twice) before the agent stops
+  max_seconds_per_job: 360       # wall-clock limit for walking one application (older name: max_seconds, still read when this is unset)
+  # Every stop says exactly why (the limit hit, or "Blocked: the site sent a verification code to your email" / "... creating a new
+  # account") and keeps failure.png. A limit is tried again next cycle; a verification code or a new account waits for you.
   consensus: 2                   # model votes (in different menu orders) that must agree; 1 = trust a single answer
   allowed_domains: []            # extra sites the agent may follow to (e.g. ["jobs.mycompany-careers.com"]); ATS platforms are always allowed
   probation:

@@ -38,6 +38,8 @@ DEFAULT_AGENT_CFG: dict[str, Any] = {
     "enabled": True,
     "takeover": True,           # a dedicated handler that finds nothing it knows how to do hands the page to the agent
     "max_steps": 30,            # pages/actions before giving up
+    "max_retries_per_step": 2,  # a page that comes back after a forward click gets this many more tries (other buttons; one is never pressed twice)
+    "max_seconds_per_job": None,  # wall-clock budget for one application; None = use max_seconds (its older name)
     "max_seconds": 360,         # wall-clock budget for one application
     "consensus": 2,             # model votes (in different menu orders) that must agree; 1 = trust a single answer
     "allowed_domains": [],      # extra sites the agent may follow links to
@@ -124,6 +126,7 @@ class ApplyAgent:
         self._tried: Counter[tuple[str, str, str]] = Counter()
         self._fills: Counter[str] = Counter()
         self._visits: Counter[str] = Counter()
+        self._forward_clicks: Counter[str] = Counter()    # page signature -> forward clicks made on it (max_retries_per_step)
         self._pressed_uploads: set[tuple[str, str]] = set()   # (document, button) already tried: a button that stays on the page is not pressed again
         self._answering = 0.0                              # seconds spent drafting answers: a long form must not use up the page-walking budget
         self._after_apply = False
@@ -142,20 +145,37 @@ class ApplyAgent:
         except OSError:
             pass
 
+    def _seconds_limit(self) -> float:
+        """agent.max_seconds_per_job, or the older agent.max_seconds when it is not set."""
+        for value in (self.cfg.get("max_seconds_per_job"), self.cfg.get("max_seconds"), DEFAULT_AGENT_CFG["max_seconds"]):
+            try:
+                seconds = float(value)
+            except (TypeError, ValueError):
+                continue                                   # unset or not a number: the next one (a typo must not crash every job)
+            if seconds > 0:
+                return seconds
+        return float(DEFAULT_AGENT_CFG["max_seconds"])
+
     def run(self) -> AgentRun:
         self._reset_trace()
         started = self.clock()
+        seconds = self._seconds_limit()
+        retries = int(self.cfg.get("max_retries_per_step", 2))
         while True:
             self.step += 1
             if self.step > int(self.cfg["max_steps"]):
-                raise AgentStop("budget", f"no way to finish within {self.cfg['max_steps']} steps")
-            if self.clock() - started - self._answering > float(self.cfg["max_seconds"]):
-                raise AgentStop("budget", f"no way to finish within {self.cfg['max_seconds']} seconds")
+                raise AgentStop("budget", f"Stopped: no way to finish within {self.cfg['max_steps']} steps (the max_steps limit)")
+            if self.clock() - started - self._answering > seconds:
+                raise AgentStop("budget", f"Stopped: no way to finish within {seconds:g} seconds (the max_seconds_per_job limit)")
 
             snap = take_snapshot(self.session)
             self._fence(snap)
             self._check_step_was_accepted(snap)
             sig = snap.signature()
+            if self._forward_clicks[sig] > retries:                     # clicked forward 1 + retries times and the same page came back
+                step = snap.title or (snap.questions[0].label if snap.questions else "") or "this page"
+                raise AgentStop("budget", f'Stopped: the step "{step[:60]}" did not go through after {self._forward_clicks[sig]} tries '
+                                          f"(the max_retries_per_step limit)")
             self._visits[sig] += 1
             if self._visits[sig] > 4:
                 raise AgentStop("stuck", "the same page keeps coming back; the flow is going in circles")
@@ -199,6 +219,8 @@ class ApplyAgent:
             "already_applied": ("duplicate", "the site says this job was already applied to"),
             "closed": ("closed", "the posting is closed or no longer available"),
             "captcha": ("captcha", "a CAPTCHA is in the way" + (f" ({snap.captcha_detail})" if snap.captcha_detail else "")),
+            "email_verification": ("verification", "Blocked: the site sent a verification code to your email"),
+            "account_creation": ("account", "Blocked: the site requires creating a new account"),
             "login": ("login", "the site wants an account or sign-in"),
         }.get(snap.page_type)
         if stop:
@@ -371,6 +393,8 @@ class ApplyAgent:
 
     def _click(self, snap: PageSnapshot, sig: str, action: Action) -> None:
         self._tried[(sig, action.label.lower(), action.href)] += 1
+        if action.category not in ("cookie_reject", "cookie_accept"):
+            self._forward_clicks[sig] += 1
         if action.category in ("next", "review", "submit"):
             self._after_click = (frozenset(q.label for q in snap.questions), set(snap.errors))
         if action.category == "apply":

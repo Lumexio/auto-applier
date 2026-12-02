@@ -37,6 +37,11 @@ def _short(text: str, limit: int = MAX_DETAIL) -> str:
     return text if len(text) <= limit else text[: limit - 1].rstrip() + "…"
 
 
+def _without_prefix(text: str) -> str:
+    """The message without the "agent: " its handler puts in front."""
+    return text[len("agent: "):] if text.startswith("agent: ") else text
+
+
 def _after_colon(text: str) -> str:
     return text.split(": ", 1)[1] if ": " in text else text
 
@@ -89,6 +94,8 @@ def explain(status: str | None, error_code: str | None = None, error_message: st
     if status == "failed":
         if code == "interrupted":
             return "Interrupted before submitting — tried again next cycle"
+        if code == "limit":                                          # the exact exploration limit that was hit
+            return _short(_without_prefix(message)) or "Stopped: hit an exploration limit"
         return f"Failed: {_short(message)}" if message else "Failed"
 
     if status == "skipped":
@@ -109,6 +116,9 @@ def explain(status: str | None, error_code: str | None = None, error_message: st
     if status == "needs_review":
         if code == "needs_answers":
             return _missing_answer(message)
+        if code in ("verification_code", "account_required"):          # the exact obstacle only you can clear
+            fallback = "Blocked: the site wants a verification code" if code == "verification_code" else "Blocked: the site requires creating a new account"
+            return _short(_without_prefix(message)) or fallback
         if code == "rejected_by_form":
             return f"Form rejected the submission: {_short(message)}" if message else "Form rejected the submission"
         if code in _NEEDS_REVIEW_CODES:
