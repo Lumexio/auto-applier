@@ -17,7 +17,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
-from decisions import explain
+from decisions import LIFECYCLE_STAGES, explain
 from limits import daily_cap
 
 OLLAMA_DEFAULT = "http://127.0.0.1:11434"
@@ -208,6 +208,7 @@ class Snapshot:
     cap_limit: int = 0                 # 0 = no daily cap
     run: dict[str, Any] | None = None
     funnel: dict[str, int] = field(default_factory=dict)
+    pipeline: dict[str, int] = field(default_factory=dict)              # after you applied: submitted / replied / interview / rejected / offer
     stage3: dict[str, int] = field(default_factory=dict)                 # outcomes of the latest run's applications
     recent: list[AppRow] = field(default_factory=list)
     now: NowInfo | None = None
@@ -363,6 +364,12 @@ def _fill_from_db(snap: Snapshot, conn: sqlite3.Connection | None, cfg: dict[str
           FROM pending_questions GROUP BY question_key ORDER BY jobs DESC, question_key""")]
 
     snap.vetoes = _vetoes(conn)
+
+    if "lifecycle" in _columns(conn, "applications"):               # a database from before tracking existed has no pipeline yet
+        snap.pipeline = dict.fromkeys(LIFECYCLE_STAGES, 0)
+        for r in _rows(conn, "SELECT COALESCE(lifecycle, 'submitted') AS lifecycle, COUNT(*) AS n FROM applications WHERE status = 'submitted' GROUP BY 1"):
+            if r["lifecycle"] in snap.pipeline:
+                snap.pipeline[r["lifecycle"]] = r["n"]
 
     needed = int(((cfg.get("agent") or {}).get("probation") or {}).get("clean_runs_to_trust", 3))
     probation_on = bool(((cfg.get("agent") or {}).get("probation") or {}).get("enabled", True))
@@ -600,7 +607,8 @@ def job_detail(root: str | Path, job_id: str) -> dict[str, Any]:
     root = Path(root)
     cfg = load_config(root)
     db_path = root / str((cfg.get("daemon") or {}).get("state_db", "state.db"))
-    out: dict[str, Any] = {"job_id": job_id, "app": None, "job": None, "fit": None, "answers": [], "probation": None, "steps": [], "shots": []}
+    out: dict[str, Any] = {"job_id": job_id, "app": None, "job": None, "fit": None, "answers": [], "probation": None, "steps": [], "shots": [],
+                           "lifecycle": []}
     folder = root / "applications" / safe_dirname(job_id)
     if db_path.is_file():
         try:
@@ -617,6 +625,8 @@ def job_detail(root: str | Path, job_id: str) -> dict[str, Any]:
             rows = _rows(conn, "SELECT id, title, company, location, apply_url, source, score, reason, ats, "
                                f"{_maybe(jobs, 'j', 'priority')}, {_maybe(jobs, 'j', 'rank_explanation')} FROM jobs j WHERE id = ?", (job_id,))
             out["job"] = dict(rows[0]) if rows else None
+            out["lifecycle"] = [dict(r) for r in _rows(        # empty when the table does not exist yet (_rows swallows the error)
+                conn, "SELECT kind, stage, note, occurred_at FROM lifecycle_events WHERE job_id = ? ORDER BY occurred_at, id", (job_id,))]
         finally:
             if conn is not None:
                 conn.close()

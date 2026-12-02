@@ -13,6 +13,9 @@ import re
 
 MAX_DETAIL = 110
 
+# What happened after a confirmed submission, in the usual order (state.py enforces it; the dashboards list it in this order).
+LIFECYCLE_STAGES = ("submitted", "replied", "interview", "rejected", "offer")
+
 # Why stage 2 dropped a posting before it was ever queued (the stage2_drops table).
 DROP_REASONS: dict[str, str] = {
     "salary": "Salary below minimum",

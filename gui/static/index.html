@@ -433,6 +433,7 @@ function applicationsTab(kind) {
   const fitSkips = (ib.fit || []).filter(f => f.where !== "disputed");
   fitSkips.forEach(f => { if (!skipped.some(r => r.job_id === f.job_id)) skipped.push({ ...f, status: "skipped", detail: f.summary }); });
   const groups = applied ? [["Applied", ib.submitted || []]] : [["Failed attempts", ib.failed || []], ["Skipped jobs", skipped]];
+  const pipeline = (state.overview && state.overview.pipeline) || {};
   const box = h("input", { type: "search", placeholder: "Search by company, job title, or reason", "aria-label": "Filter applications", value: state.filter });
   const list = h("div", {});
   const render = () => {
@@ -445,14 +446,30 @@ function applicationsTab(kind) {
       if (!shown.length) list.append(h("div", { class: "empty" }, filter ? "No matches." : "No jobs in this group."));
       shown.slice(0, 100).forEach(r => {
         const fit = !applied && r.status === "skipped" ? fitSkips.find(f => f.job_id === r.job_id) : null;
-        list.append(fit ? fitCard(fit) : jobCard(r, applied ? [] : [["Try again", "retry", "primary"], ["Skip this job", "skip", ""], ["I applied myself", "applied", ""]]));
+        list.append(fit ? fitCard(fit) : applied ? appliedCard(r) : jobCard(r, [["Try again", "retry", "primary"], ["Skip this job", "skip", ""], ["I applied myself", "applied", ""]]));
       });
       if (shown.length > 100) list.append(h("p", { class: "hint" }, "Showing the newest 100. Search to narrow the list."));
     }
   };
   box.addEventListener("input", render); render();
+  const funnel = applied && Object.keys(pipeline).length
+    ? h("p", {}, h("b", {}, "After you applied: "), Object.entries(pipeline).map(([stage, n]) => h("span", { class: "chip" }, `${stage} ${n}`)))
+    : null;
   return [h("h2", {}, applied ? "Applied applications" : "Not applied"),
-    h("p", { class: "hint" }, applied ? "Confirmed submissions and applications you marked as applied. These jobs will not be sent again." : "Failed attempts and skipped jobs, grouped separately. Applications needing a decision are in Needs review."), box, list];
+    h("p", { class: "hint" }, applied ? "Confirmed submissions and applications you marked as applied. These jobs will not be sent again. Record what happened next with the buttons on each one." : "Failed attempts and skipped jobs, grouped separately. Applications needing a decision are in Needs review."), funnel, box, list];
+}
+
+// An applied job: where it stands now, and buttons to record what happened next (with an optional note, kept with its date).
+const STAGES = [["Replied", "replied"], ["Interview", "interview"], ["Rejected", "rejected"], ["Offer", "offer"]];
+function appliedCard(p) {
+  const note = h("input", { type: "text", placeholder: "Note (optional), e.g. Technical screen Friday 10am", "aria-label": "Note for " + (p.title || "this job"), maxlength: "1000" });
+  const buttons = STAGES.map(([label, stage]) => btn(label, (b) => act({ action: "lifecycle", job_id: p.job_id, stage, note: note.value }, b),
+    stage === p.lifecycle ? "primary" : ""));
+  return h("div", { class: "card" },
+    h("div", { class: "row" }, h("div", { class: "grow" }, who(p), " ", link(p.url, "Open the posting ↗")),
+      h("span", { class: "chip" }, p.lifecycle || "submitted"), p.when ? h("span", { class: "muted small" }, ago(p.when)) : null),
+    p.reason ? h("div", { class: "small" }, h("b", {}, "Why: "), p.reason) : null,
+    note, h("div", { class: "actions" }, buttons, detailsBtn(p.job_id)));
 }
 
 // ---------------------------------------------------------------- tab: saved answers
@@ -541,6 +558,11 @@ async function openJob(jobId) {
   if (d.reason) kids.push(h("p", {}, h("b", {}, "Why: "), d.reason,
     d.decision_picture ? h("span", {}, "  ", h("a", { href: fileUrl(jobId, d.decision_picture), target: "_blank", rel: "noopener" }, "See the picture ↗")) : null));
   if (d.rank_explanation) kids.push(h("p", { class: "small muted" }, h("b", {}, "Ranked: "), d.rank_explanation));
+  if ((d.lifecycle || []).length) {
+    kids.push(h("h2", {}, "After you applied"));
+    d.lifecycle.forEach((e) => kids.push(h("div", { class: "small" }, h("span", { class: "muted" }, (e.occurred_at || "").slice(0, 16).replace("T", " ") + "  "),
+      h("b", {}, e.kind === "stage" ? e.stage : "note"), e.note ? "  " + e.note : "")));
+  }
   if (app.error_message) kids.push(h("p", {}, h("b", {}, "What happened: "), app.error_message));
   if (d.fit) {
     kids.push(h("h2", {}, "Fit"), h("p", { class: "small" }, `${d.fit.verdict || "?"} at ${pct(d.fit.score)} (${d.fit.model || "?"}). ${d.fit.summary || ""}`));

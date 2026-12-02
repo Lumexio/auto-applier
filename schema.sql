@@ -104,8 +104,20 @@ CREATE TABLE IF NOT EXISTS applications (
     attempts          INTEGER NOT NULL DEFAULT 0,
     decision_reason   TEXT,               -- plain-language outcome (decisions.explain): "Waiting for login", "Application confirmed"
     decision_screenshot TEXT,             -- picture taken during this attempt, e.g. applications/<job>/failure.png
+    lifecycle         TEXT,               -- after a confirmed submit: submitted | replied | interview | rejected | offer
     UNIQUE(job_id)
 );
+
+-- What happened after you applied: one dated row per stage change or note (state.LIFECYCLE_STAGES). Never rewritten.
+CREATE TABLE IF NOT EXISTS lifecycle_events (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    job_id      TEXT NOT NULL,
+    kind        TEXT NOT NULL CHECK (kind IN ('stage','note')),
+    stage       TEXT NOT NULL CHECK (stage IN ('submitted','replied','interview','rejected','offer')),
+    note        TEXT NOT NULL DEFAULT '',
+    occurred_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_lifecycle_job ON lifecycle_events(job_id, occurred_at);
 
 -- Postings stage 2 dropped before they were queued, and why ("Salary below minimum", "Location ineligible"). One row per posting,
 -- forgotten after 30 days unseen (StateStore.log_stage2_drop).

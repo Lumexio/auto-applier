@@ -12,7 +12,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Generator
 
-from decisions import DROP_REASONS, explain
+from decisions import DROP_REASONS, LIFECYCLE_STAGES, explain
 
 # An application in one of these states must never be started again automatically:
 # the posting was (or may have been) applied to, or a human has to look at it first.
@@ -20,6 +20,9 @@ BLOCKING_STATUSES = ("submitted", "unconfirmed", "in_progress", "needs_review", 
 # These can be retried, but only up to `max_attempts` times.
 RETRYABLE_STATUSES = ("failed", "skipped")
 DEFAULT_MAX_ATTEMPTS = 3
+# LIFECYCLE_STAGES (decisions.py): what happened after a confirmed submission. You may move between them in any direction (a correction
+# is just another dated event); only a submitted application has one.
+MAX_LIFECYCLE_NOTE = 1000
 
 
 def utc_now() -> str:
@@ -93,6 +96,8 @@ class ApplicationTransaction:
             (self.job_id, self.run_id, status, self.mode, ats, ats_id, now, sub_at, fin_at, error_code, error, starts_attempt,
              reason, picture, starts_attempt),
         )
+        if status == "submitted":
+            self.state._start_lifecycle(self.job_id)
         self.state.conn.commit()
 
     def refund_attempt(self) -> None:
@@ -140,6 +145,8 @@ class StateStore:
         # Plain-language outcome (decisions.explain) and the picture of this attempt; old rows get their reason backfilled below.
         ("applications", "decision_reason", "TEXT", None),
         ("applications", "decision_screenshot", "TEXT", None),
+        # Where a submitted application stands now (LIFECYCLE_STAGES); its dated history is in lifecycle_events.
+        ("applications", "lifecycle", "TEXT", None),
     )
 
     def _migrate(self) -> None:
@@ -160,6 +167,9 @@ class StateStore:
         # Every start, not only the one that added the column: a backfill cut short by a crash is finished next time. Cheap when done.
         if self.conn.execute("SELECT 1 FROM applications WHERE decision_reason IS NULL LIMIT 1").fetchone():
             self._explain_applications("decision_reason IS NULL")
+        # Every submitted application is tracked from "submitted", dated when it was sent (also those from before tracking existed,
+        # or written by a path that did not start it). Idempotent: a row that already has a stage or a history is left alone.
+        self._start_lifecycle()
         self.conn.commit()
 
     def _explain_applications(self, where: str, args: tuple = ()) -> None:
@@ -364,6 +374,103 @@ class StateStore:
             ),
         )
         self.conn.commit()
+
+    # ---- After you applied (lifecycle) ------------------------------------------
+
+    _MISSING_START = ("a.status = 'submitted' AND NOT EXISTS (SELECT 1 FROM lifecycle_events e "
+                      "WHERE e.job_id = a.job_id AND e.kind = 'stage' AND e.stage = 'submitted')")
+
+    def _start_lifecycle(self, job_id: str | None = None) -> None:
+        """Every submitted application starts at "submitted" with that event, dated when it was sent. Fills in only what is missing
+        (also for one written by an older daemon before you moved it on), so it is safe to call any time. Caller commits."""
+        only, args = (" AND a.job_id = ?", (job_id,)) if job_id is not None else ("", ())
+        self.conn.execute(f"UPDATE applications AS a SET lifecycle = 'submitted' WHERE a.status = 'submitted' AND a.lifecycle IS NULL{only}", args)
+        self.conn.execute(
+            f"""
+            INSERT INTO lifecycle_events(job_id, kind, stage, note, occurred_at)
+            SELECT a.job_id, 'stage', 'submitted', '', COALESCE(a.submitted_at, a.finished_at, a.started_at, ?)
+              FROM applications a WHERE {self._MISSING_START}{only}
+            """,
+            (utc_now(), *args),
+        )
+
+    def _tracked(self, job_id: str) -> sqlite3.Row:
+        row = self.conn.execute("SELECT status, lifecycle FROM applications WHERE job_id = ?", (job_id,)).fetchone()
+        if row is None or row["status"] != "submitted":
+            raise ValueError(f"{job_id} is not a submitted application, so there is nothing to track after applying")
+        self._start_lifecycle(job_id)
+        return row
+
+    @staticmethod
+    def _note(note: str) -> str:
+        note = " ".join(str(note or "").split())
+        if len(note) > MAX_LIFECYCLE_NOTE:
+            raise ValueError(f"the note is longer than {MAX_LIFECYCLE_NOTE} characters")
+        return note
+
+    def set_lifecycle(self, job_id: str, stage: str, note: str = "") -> str:
+        """Move a submitted application to ``stage`` (any direction), keeping a dated event with ``note``. Returns the stage it left."""
+        if stage not in LIFECYCLE_STAGES:
+            raise ValueError(f"the stage must be one of: {', '.join(LIFECYCLE_STAGES)}")
+        note = self._note(note)
+        previous = self._tracked(job_id)["lifecycle"] or "submitted"
+        self.conn.execute("UPDATE applications SET lifecycle = ? WHERE job_id = ?", (stage, job_id))
+        self.conn.execute(
+            "INSERT INTO lifecycle_events(job_id, kind, stage, note, occurred_at) VALUES (?, 'stage', ?, ?, ?)", (job_id, stage, note, utc_now())
+        )
+        self.conn.commit()
+        return previous
+
+    def add_lifecycle_note(self, job_id: str, note: str) -> None:
+        """A dated note on a submitted application, without changing its stage ("Sent the take-home")."""
+        current = self._tracked(job_id)["lifecycle"] or "submitted"
+        note = self._note(note)
+        if not note:
+            raise ValueError("the note is empty")
+        self.conn.execute(
+            "INSERT INTO lifecycle_events(job_id, kind, stage, note, occurred_at) VALUES (?, 'note', ?, ?, ?)", (job_id, current, note, utc_now())
+        )
+        self.conn.commit()
+
+    def lifecycle_events(self, job_id: str) -> list[dict[str, Any]]:
+        """The dated history of one application after it was sent, oldest first."""
+        rows = self.conn.execute(
+            "SELECT kind, stage, note, occurred_at FROM lifecycle_events WHERE job_id = ? ORDER BY occurred_at, id", (job_id,)
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    def lifecycle_counts(self) -> dict[str, int]:
+        """How many submitted applications stand at each stage (every stage present, 0 when none)."""
+        counts = dict.fromkeys(LIFECYCLE_STAGES, 0)
+        for r in self.conn.execute(
+            "SELECT COALESCE(lifecycle, 'submitted') AS lifecycle, COUNT(*) AS n FROM applications WHERE status = 'submitted' GROUP BY 1"
+        ):
+            if r["lifecycle"] in counts:
+                counts[r["lifecycle"]] = r["n"]
+        return counts
+
+    def lifecycle_jobs(self, stage: str | None = None, job_prefix: str | None = None) -> list[dict[str, Any]]:
+        """Submitted applications with their stage and last update, most recently updated first; optionally one stage or job-id prefix."""
+        where, args = ["a.status = 'submitted'"], []
+        if stage:
+            where.append("COALESCE(a.lifecycle, 'submitted') = ?")
+            args.append(stage)
+        if job_prefix is not None:
+            if not job_prefix:
+                return []                                         # an empty id must not match every application
+            where.append("a.job_id LIKE ? ESCAPE '\\'")
+            args.append(job_prefix.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%")
+        rows = self.conn.execute(
+            f"""
+            SELECT a.job_id, COALESCE(a.lifecycle, 'submitted') AS lifecycle, a.submitted_at, j.title, j.company,
+                   (SELECT MAX(e.occurred_at) FROM lifecycle_events e WHERE e.job_id = a.job_id) AS updated_at
+              FROM applications a LEFT JOIN jobs j ON j.id = a.job_id
+             WHERE {' AND '.join(where)}
+             ORDER BY COALESCE(updated_at, a.submitted_at, a.started_at) DESC
+            """,
+            args,
+        ).fetchall()
+        return [dict(r) for r in rows]
 
     # ---- Stage 2 drop log -----------------------------------------------------
 
@@ -749,6 +856,7 @@ class StateStore:
             (now, now, now, job_id, *self._DECIDABLE),
         )
         self._explain_applications("job_id = ?", (job_id,))
+        self._start_lifecycle(job_id)
         self.conn.commit()
         return cur.rowcount > 0
 
@@ -813,6 +921,7 @@ class StateStore:
             (now, now, ("confirmed on a later look: " + evidence)[:300], job_id),
         )
         self._explain_applications("job_id = ?", (job_id,))
+        self._start_lifecycle(job_id)
         self.conn.commit()
         return cur.rowcount > 0
 

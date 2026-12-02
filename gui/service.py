@@ -18,11 +18,11 @@ from typing import Any, Iterator
 
 import fit_review
 import outreach_queue
-from decisions import explain
+from decisions import LIFECYCLE_STAGES, explain
 import worker_control
 from form_questions import WHOLE_LIST_MAX, normalize_key
 from sites import DEFAULT_PROBATION
-from state import StateStore
+from state import MAX_LIFECYCLE_NOTE, StateStore
 from tui import data
 from gui import setup, login
 
@@ -130,6 +130,7 @@ class Desk:
             "now": ({"job_id": now.app.job_id, "title": now.app.title, "company": now.app.company, "live": now.live}
                     if now else None),
             "recent": [self._app_summary(a) for a in snap.recent[:40]],
+            "pipeline": snap.pipeline,
             "log": [_clip(line, 240) for line in snap.log[-30:]],
             "alerts": self._alerts(snap),
             "outcomes": self._outcomes(),
@@ -294,11 +295,16 @@ class Desk:
         return out
 
     _APP_COLUMNS = """a.job_id, a.status, a.error_code, a.error_message, a.ats, a.attempts, a.started_at, a.finished_at, a.submitted_at,
-                      j.title, j.company, COALESCE(j.apply_url, j.url) AS url"""
+                      {lifecycle}, j.title, j.company, COALESCE(j.apply_url, j.url) AS url"""
+
+    def _app_columns(self, s: StateStore) -> str:
+        """The columns the lists read. The page reads through a read-only connection that never migrates, so a column added by a
+        newer version (lifecycle) is read only when the database already has it."""
+        return self._APP_COLUMNS.format(lifecycle=data._maybe(data._columns(s.conn, "applications"), "a", "lifecycle"))
 
     def _parked(self, s: StateStore) -> list[dict[str, Any]]:
         rows = s.conn.execute(
-            f"""SELECT {self._APP_COLUMNS} FROM applications a LEFT JOIN jobs j ON j.id = a.job_id
+            f"""SELECT {self._app_columns(s)} FROM applications a LEFT JOIN jobs j ON j.id = a.job_id
                  WHERE a.status = 'needs_review' AND COALESCE(a.error_code, '') NOT IN ('needs_answers', 'fit_disagreement', 'probation')
                  ORDER BY COALESCE(a.finished_at, a.started_at) DESC"""
         ).fetchall()
@@ -313,12 +319,12 @@ class Desk:
 
     def _by_status(self, s: StateStore, status: str, limit: int = 300) -> list[dict[str, Any]]:
         rows = s.conn.execute(
-            f"""SELECT {self._APP_COLUMNS} FROM applications a LEFT JOIN jobs j ON j.id = a.job_id
+            f"""SELECT {self._app_columns(s)} FROM applications a LEFT JOIN jobs j ON j.id = a.job_id
                  WHERE a.status = ? ORDER BY COALESCE(a.finished_at, a.started_at) DESC LIMIT ?""",
             (status, limit),
         ).fetchall()
         return [{**self._job(r), "status": r["status"], "detail": _clip(r["error_message"], 300), "error_code": r["error_code"] or "", "site": r["ats"] or "",
-                 "reason": explain(r["status"], r["error_code"], r["error_message"]),
+                 "reason": explain(r["status"], r["error_code"], r["error_message"]), "lifecycle": r["lifecycle"],
                  "attempts": r["attempts"] or 0, "when": r["finished_at"] or r["started_at"] or ""} for r in rows]
 
     def _probation(self, s: StateStore) -> list[dict[str, Any]]:
@@ -327,7 +333,7 @@ class Desk:
         clean = {r["site_key"]: r["clean_runs"] for r in s.list_sites()}
         site_of = {r["job_id"]: r["site_key"] for r in s.conn.execute("SELECT job_id, site_key FROM site_clean_runs")}
         rows = s.conn.execute(
-            f"""SELECT {self._APP_COLUMNS} FROM applications a LEFT JOIN jobs j ON j.id = a.job_id
+            f"""SELECT {self._app_columns(s)} FROM applications a LEFT JOIN jobs j ON j.id = a.job_id
                  WHERE a.status = 'needs_review' AND a.error_code = 'probation'
                  ORDER BY COALESCE(a.finished_at, a.started_at) DESC"""
         ).fetchall()
@@ -388,6 +394,7 @@ class Desk:
         decided = Path(str((app or {}).get("decision_screenshot") or "")).name
         return {
             "reason": detail.get("reason") or "", "rank_explanation": (job or {}).get("rank_explanation") or "",
+            "lifecycle": detail.get("lifecycle") or [],
             "decision_picture": decided if decided in shots else "",               # only a picture the /file route will serve
             "job_id": job_id, "app": app, "job": job, "fit": detail.get("fit"), "probation": detail.get("probation"),
             "answers": detail.get("answers") or [], "steps": (detail.get("steps") or [])[-SHOWN_STEPS:],
@@ -564,6 +571,19 @@ class Desk:
         enabled = bool((self.config().get("outreach") or {}).get("enabled"))
         return {"ok": True, "message": "Approved. The daemon sends it after its next cycle." if enabled
                 else "Approved, but outreach.enabled is false in the config, so nothing is sent until you switch it on and restart the daemon."}
+
+    def _do_lifecycle(self, args: dict[str, Any]) -> dict[str, Any]:
+        """What happened after you applied: move a submitted application to a stage, with an optional dated note."""
+        job_id, stage = self._text(args, "job_id", 200), args.get("stage")
+        if stage not in LIFECYCLE_STAGES:
+            raise ActionError(f"Choose one of: {', '.join(LIFECYCLE_STAGES)}.")
+        note = self._text(args, "note", MAX_LIFECYCLE_NOTE)
+        try:
+            with self.writer() as s:
+                previous = s.set_lifecycle(job_id, stage, note)
+        except ValueError as e:
+            raise ActionError(f"Not changed: {e}.") from None
+        return {"ok": True, "message": f"Moved from {previous} to {stage}." + (" Note saved." if note else "")}
 
     def _do_job(self, args: dict[str, Any]) -> dict[str, Any]:
         """What happened to a parked, unconfirmed or failed posting: you applied yourself, try it again, or never apply."""
