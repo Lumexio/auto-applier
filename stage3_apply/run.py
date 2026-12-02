@@ -946,6 +946,10 @@ def stage3_run(
                     if tx:
                         tx.mark("skipped", ats=handler.name, error="Login required")
                         tx.refund_attempt()           # the session's fault, not this job's: a signed-out browser must not use up every job's attempts
+                        try:                          # "Sign in and continue" (resume_login.py) opens this page
+                            tx.record_login_url(session.current_url() if hasattr(session, "current_url") else "")
+                        except Exception:
+                            pass
                     if walls == SIGN_IN_WALLS_BEFORE_GIVING_UP:
                         print(f"[Stage 3] {walls} postings in a row on {domain} sent the browser to a sign-in page: the session has probably expired, so "
                               f"that site's remaining jobs wait for the next cycle. Sign in again in the bot's own browser, for example: "

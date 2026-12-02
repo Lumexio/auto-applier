@@ -14,6 +14,7 @@ import traceback
 import urllib.parse
 from datetime import datetime, timezone
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 from profile_gen import describe_gaps, parse_resume_to_profile
@@ -454,6 +455,8 @@ def main() -> None:
     parser.add_argument("--browser", choices=["firefox", "chromium", "webkit"], help="Browser engine override (default: from config or firefox)")
     parser.add_argument("--login", nargs="?", const="https://google.com", help="Launch browser with persistent profile to manually log into target sites")
     parser.add_argument("--sync-cookies", action="store_true", help="Sync cookies from system Firefox profile to Auto Applier browser profile")
+    parser.add_argument("--resume-login", metavar="JOB_ID",
+                        help="Sign in and continue: open the sign-in page a parked job hit, wait while you sign in, then apply to that one job")
     args = parser.parse_args()
 
     cfg = load_yaml_config(args.config)
@@ -471,6 +474,14 @@ def main() -> None:
         browser_data = browser_cfg.get("user_data_dir", "./.browser_profile")
         open_login_session(url=args.login, user_data_dir=browser_data, browser_type=selected_browser)
         return
+
+    if args.resume_login:
+        import resume_login
+
+        db_path = cfg.get("daemon", {}).get("state_db", "state.db")
+        # Only the profile loader is needed (it creates profile.json from your sources when it is missing), not a whole daemon.
+        profile = Daemon.load_or_generate_profile(SimpleNamespace(profile_path=Path(args.profile)))
+        raise SystemExit(resume_login.cli(db_path, args.resume_login, cfg=cfg, profile=profile))
 
     daemon = Daemon(config_path=args.config, profile_path=args.profile)
     daemon.config = cfg

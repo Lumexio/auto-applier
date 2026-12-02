@@ -38,14 +38,19 @@ def control(root, db_path, action):
         if action == 'stop':
             try:
                 login_state = json.loads((root / '.login-session.json').read_text())
-                if login_state.get('state') in ('starting', 'open'):
+                if login_state.get('state') in ('starting', 'open', 'continuing'):
                     (root / '.login-no-resume').touch()
+                if login_state.get('state') == 'continuing' and pid and pid == int(login_state.get('pid') or 0):
+                    # The lock is held by the sign-in window finishing one job, not by the worker: a stop file would be read by
+                    # nobody and would stop the next daemon at its first step. It ends by itself and does not restart the worker.
+                    return ('A "Sign in and continue" job is finishing in the bot\'s browser; it ends by itself and automatic '
+                            'applications will not restart afterwards.')
             except (OSError, ValueError):
                 pass
         if action != 'stop':
             try:
                 login = json.loads((root / '.login-session.json').read_text())
-                if login.get('state') in ('starting', 'open'):
+                if login.get('state') in ('starting', 'open', 'continuing'):      # continuing: a "Sign in and continue" job is running
                     os.kill(int(login['pid']), 0)
                     raise ValueError('Finish the sign-in window and click Save and close before starting applications.')
             except (OSError, KeyError, json.JSONDecodeError):

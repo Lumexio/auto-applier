@@ -21,7 +21,7 @@ def status(root):
         data = json.loads((Path(root) / STATE).read_text())
     except (OSError, ValueError):
         return {'state': 'idle'}
-    if data.get('state') in ('starting', 'open'):
+    if data.get('state') in ('starting', 'open', 'continuing'):
         try:
             os.kill(int(data['pid']), 0)
         except (OSError, ValueError, KeyError):
@@ -29,11 +29,18 @@ def status(root):
     return data
 
 
-def start(root, db_path, platform, supplied_url=''):
+def start(root, db_path, platform, supplied_url='', job_id=None):
+    """Open the sign-in window. ``platform`` 'resume' is "Sign in and continue": ``supplied_url`` is then the sign-in page stored for
+    ``job_id`` (the caller looked it up; it never comes from a request), and after Save and close that one job is applied to."""
     root = Path(root)
-    if status(root).get('state') in ('starting', 'open'):
+    if status(root).get('state') in ('starting', 'open', 'continuing'):
         raise ValueError('Finish the current sign-in window first.')
-    if platform == 'workday':
+    if platform == 'resume':
+        from resume_login import web_address
+        url = web_address(supplied_url)
+        if not url or not job_id:
+            raise ValueError('That job has no sign-in page to open.')
+    elif platform == 'workday':
         parsed = urlparse(supplied_url)
         host = parsed.hostname or ''
         if parsed.scheme != 'https' or parsed.username or parsed.password or not any(host.endswith('.' + h) for h in ('myworkdayjobs.com', 'myworkday.com')):
@@ -49,7 +56,8 @@ def start(root, db_path, platform, supplied_url=''):
     (root / CLOSE).unlink(missing_ok=True)
     (root / '.login-no-resume').unlink(missing_ok=True)
     with (root / 'login.log').open('a') as log:
-        proc = subprocess.Popen([sys.executable, '-u', '-m', 'gui.login', str(root), str(db_path), platform, url, '1' if resume else '0'],
+        proc = subprocess.Popen([sys.executable, '-u', '-m', 'gui.login', str(root), str(db_path), platform, url, '1' if resume else '0',
+                                 str(job_id or '')],
                                 cwd=root, stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True)
     write_file(root / STATE, json.dumps({'state': 'starting', 'platform': platform, 'pid': proc.pid,
                                           'message': 'Waiting for automatic applications to stop, then opening the sign-in window.'}))
@@ -63,7 +71,7 @@ def close(root):
     return {'ok': True, 'message': 'Closing the browser and saving its session.'}
 
 
-def run(root, db_path, platform, url, resume):
+def run(root, db_path, platform, url, resume, job_id=None):
     from playwright.sync_api import sync_playwright
     from config_loader import load_config
     root = Path(root)
@@ -104,6 +112,11 @@ def run(root, db_path, platform, url, resume):
             if 'https://app.joinhandshake.com/job-search/' not in sources:
                 sources.append('https://app.joinhandshake.com/job-search/')
             write_file(cfg_path, yaml.safe_dump(local, sort_keys=False))
+        if job_id:                                     # "Sign in and continue": apply to that one job now, before the worker restarts
+            update('continuing', 'Signed in. Continuing the application in the bot\'s browser…')
+            from resume_login import continue_in_project
+            update('saved', f'Signed in and continued: {continue_in_project(root, db_path, job_id)}')
+            return
         update('saved', 'Browser session saved. Use Connect again if the website asks you to sign in.')
     except Exception as e:
         update('error', str(e)[:250])
@@ -117,4 +130,4 @@ def run(root, db_path, platform, url, resume):
 
 
 if __name__ == '__main__':
-    run(*sys.argv[1:5], resume=sys.argv[5] == '1')
+    run(*sys.argv[1:5], resume=sys.argv[5] == '1', job_id=(sys.argv[6] if len(sys.argv) > 6 else '') or None)

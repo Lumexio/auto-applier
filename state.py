@@ -125,6 +125,11 @@ class ApplicationTransaction:
         self.state.conn.execute("UPDATE applications SET target_url = ? WHERE job_id = ?", (str(url or "")[:2000], self.job_id))
         self.state.conn.commit()
 
+    def record_login_url(self, url: str) -> None:
+        """The page that showed a sign-in wall, so "Sign in and continue" can open it (resume_login.py)."""
+        self.state.conn.execute("UPDATE applications SET login_url = ? WHERE job_id = ?", (str(url or "")[:2000] or None, self.job_id))
+        self.state.conn.commit()
+
     def stamp_advanced(self) -> None:
         """Called before any click that can move the form forward (PlaywrightSession.before_advance). Some sites send the application
         from a "Continue" or "Review and submit", so after this a crash is never retried. Written once per attempt."""
@@ -182,6 +187,8 @@ class StateStore:
         ("applications", "target_url", "TEXT", None),
         ("applications", "clicked_submit_at", "TEXT", None),
         ("applications", "advanced_at", "TEXT", None),
+        # Sign in and continue (resume_login.py): the page that showed the sign-in wall.
+        ("applications", "login_url", "TEXT", None),
     )
 
     def _migrate(self) -> None:

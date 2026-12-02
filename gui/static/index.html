@@ -446,7 +446,12 @@ function applicationsTab(kind) {
       if (!shown.length) list.append(h("div", { class: "empty" }, filter ? "No matches." : "No jobs in this group."));
       shown.slice(0, 100).forEach(r => {
         const fit = !applied && r.status === "skipped" ? fitSkips.find(f => f.job_id === r.job_id) : null;
-        list.append(fit ? fitCard(fit) : applied ? appliedCard(r) : jobCard(r, [["Try again", "retry", "primary"], ["Skip this job", "skip", ""], ["I applied myself", "applied", ""]]));
+        const card = fit ? fitCard(fit) : applied ? appliedCard(r) : jobCard(r, [["Try again", "retry", "primary"], ["Skip this job", "skip", ""], ["I applied myself", "applied", ""]]);
+        if (!applied && !fit && r.reason === "Waiting for login") {          // Sign in and continue: the bot's browser opens on the page it hit
+          const actions = card.querySelector(".actions");
+          if (actions) actions.prepend(btn("Sign in and continue", (b) => act({ action: "resume_login", job_id: r.job_id }, b), "primary"));
+        }
+        list.append(card);
       });
       if (shown.length > 100) list.append(h("p", { class: "hint" }, "Showing the newest 100. Search to narrow the list."));
     }

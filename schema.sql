@@ -108,6 +108,7 @@ CREATE TABLE IF NOT EXISTS applications (
     target_url        TEXT,               -- where the attempt was going (crash recovery)
     clicked_submit_at TEXT,               -- committed just before the submit click: set = it may have gone through
     advanced_at       TEXT,               -- committed before the first click that can move the form forward: set = never retried after a crash
+    login_url         TEXT,               -- the page that showed a sign-in wall ("Sign in and continue" opens it)
     UNIQUE(job_id)
 );
 

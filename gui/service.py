@@ -19,6 +19,7 @@ from typing import Any, Iterator
 import digest as digest_report
 import fit_review
 import outreach_queue
+import resume_login
 from decisions import LIFECYCLE_STAGES, explain
 import worker_control
 from form_questions import WHOLE_LIST_MAX, normalize_key
@@ -175,6 +176,24 @@ class Desk:
             return setup.upload_resume(self.root, name, content)
         except ValueError as e:
             raise ActionError(str(e)) from e
+
+    def _do_resume_login(self, args: dict[str, Any]) -> dict[str, Any]:
+        """Sign in and continue a job parked at a sign-in wall. The page opened is the one stored for that job (resume_login.ticket),
+        never an address from the request; the worker is stopped while the window is open and the job runs, then started again."""
+        job_id = self._text(args, "job_id", 200)
+        try:
+            with self.reader() as s:
+                if s is None:
+                    raise ValueError("There is no database yet.")
+                t = resume_login.ticket(s, job_id)
+            if resume_login.load_profile(self.root / "profile.json") is None:      # say so before you sign in, not after
+                raise ValueError("profile.json is missing: start the daemon once so it creates it, then try again.")
+            with setup.LOCK:
+                return login.start(self.root, self.db_path, "resume", t["login_url"], job_id=job_id)
+        except ValueError as e:
+            raise ActionError(str(e)) from e
+        except sqlite3.Error:                                         # a database from before this version: nothing is waiting yet
+            raise ActionError("Start the daemon once so it updates the database, then try again.") from None
 
     def _do_login(self, args: dict[str, Any]) -> dict[str, Any]:
         try:
