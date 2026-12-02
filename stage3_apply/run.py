@@ -809,7 +809,7 @@ def stage3_run(
 
                 # A dry run must not touch application state: it would consume retry attempts and
                 # could block the real run later. It is recorded in the events log instead.
-                tx_ctx = state.transaction(job_id, run_id or 1, mode) if (state and not is_dry_run) else None
+                tx_ctx = state.transaction(job_id, run_id or 1, mode, evidence_dir=app_dir) if (state and not is_dry_run) else None
                 tx = None
                 submit_attempted = False
                 try:

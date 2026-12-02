@@ -325,6 +325,12 @@ def render_job(detail: dict[str, Any]) -> Text:
     if app.get("error_code"):
         t.append(f"  ({app['error_code']})", style="dim")
     t.append(f"   attempts {app.get('attempts', 0)}\n")
+    if detail.get("reason"):
+        t.append("Why  ", style="bold").append(clip(detail["reason"], 200) + "\n")
+    if job.get("rank_explanation"):
+        t.append("Ranked  ", style="bold").append(clip(job["rank_explanation"], 200) + "\n", style="dim")
+    if app.get("decision_screenshot"):
+        t.append("Picture  ", style="bold").append(clip(app["decision_screenshot"], 200) + "\n", style="dim")
     if app.get("error_message"):
         t.append(clip(app["error_message"], 300) + "\n", style="dim")
     if fit:

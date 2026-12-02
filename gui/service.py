@@ -18,6 +18,7 @@ from typing import Any, Iterator
 
 import fit_review
 import outreach_queue
+from decisions import explain
 import worker_control
 from form_questions import WHOLE_LIST_MAX, normalize_key
 from sites import DEFAULT_PROBATION
@@ -198,7 +199,7 @@ class Desk:
     @staticmethod
     def _app_summary(a: Any) -> dict[str, Any]:
         return {"job_id": a.job_id, "title": a.title, "company": a.company, "status": a.status, "site": a.site,
-                "when": a.when.isoformat() if a.when else "", "error_code": a.error_code, "detail": _clip(a.detail, 200)}
+                "when": a.when.isoformat() if a.when else "", "error_code": a.error_code, "detail": _clip(a.detail, 200), "reason": a.reason}
 
     def inbox(self) -> dict[str, Any]:
         """Everything that is waiting for a person, in the order it is worth looking at."""
@@ -306,6 +307,7 @@ class Desk:
             detail = " ".join((r["error_message"] or "").split())
             kind = "apply" if detail.startswith("no automated submit") else "verify" if detail.startswith("interrupted") else "other"
             out.append({**self._job(r), "kind": kind, "detail": _clip(detail, 300), "error_code": r["error_code"] or "",
+                        "reason": explain(r["status"], r["error_code"], r["error_message"]),
                         "site": r["ats"] or "", "when": r["finished_at"] or r["started_at"] or ""})
         return out
 
@@ -316,6 +318,7 @@ class Desk:
             (status, limit),
         ).fetchall()
         return [{**self._job(r), "status": r["status"], "detail": _clip(r["error_message"], 300), "error_code": r["error_code"] or "", "site": r["ats"] or "",
+                 "reason": explain(r["status"], r["error_code"], r["error_message"]),
                  "attempts": r["attempts"] or 0, "when": r["finished_at"] or r["started_at"] or ""} for r in rows]
 
     def _probation(self, s: StateStore) -> list[dict[str, Any]]:
@@ -382,7 +385,10 @@ class Desk:
             job = {**job, "apply_url": safe_url(job.get("apply_url"))}
         shots = [name for name in ("failure.png", "form_snapshot.png") if (folder / name).is_file()]
         shots += sorted(f"trace/{Path(p).name}" for p in (detail.get("shots") or []))
+        decided = Path(str((app or {}).get("decision_screenshot") or "")).name
         return {
+            "reason": detail.get("reason") or "", "rank_explanation": (job or {}).get("rank_explanation") or "",
+            "decision_picture": decided if decided in shots else "",               # only a picture the /file route will serve
             "job_id": job_id, "app": app, "job": job, "fit": detail.get("fit"), "probation": detail.get("probation"),
             "answers": detail.get("answers") or [], "steps": (detail.get("steps") or [])[-SHOWN_STEPS:],
             "shots": [n for n in shots if _FILE_NAME.match(n)], "description": description[:SHOWN_DESCRIPTION],

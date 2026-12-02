@@ -111,6 +111,15 @@ def render(snap: data.Snapshot, parked: list[data.ParkedRow], color: bool = Fals
         if total > SHOWN:
             line(s.dim(f"… and {total - SHOWN} more"), 3)
 
+    def why(p: data.ParkedRow) -> None:
+        """The plain reason, why it was queued where it was, and the picture of that attempt (paths open from this folder)."""
+        if p.reason:
+            line(s.dim("why: ") + clip(p.reason, width - 12), 5)
+        if p.rank_explanation:
+            line(s.dim("ranked: " + clip(p.rank_explanation, width - 15)), 5)
+        if p.screenshot:
+            line(s.dim("picture: " + clip(p.screenshot, width - 15)), 5)
+
     d = snap.daemon
     line(s.bold("AUTO-APPLIER") + s.dim(f"  ·  what is waiting for you  ·  {now.strftime('%a %d %b %H:%M')}"))
     if not snap.db_ok:
@@ -170,17 +179,20 @@ def render(snap: data.Snapshot, parked: list[data.ParkedRow], color: bool = Fals
         for p in apply_by_hand[:SHOWN]:
             line(f"• {clip(p.title, 46)} @ {clip(p.company, 22)}", 3)
             link(p.url, 5)
+            why(p)
         more(len(apply_by_hand))
     if verify:
         line(s.need(plural(len(verify), "job")) + " to check by hand (a run was cut off: did the application go through?)", 1)
         for p in verify[:SHOWN]:
             line(f"• {clip(p.title, 46)} @ {clip(p.company, 22)}", 3)
             link(p.url, 5)
+            why(p)
         more(len(verify))
     if other:
         line(s.need(plural(len(other), "other parked job")) + " (python -m tui, then the job's detail for why)", 1)
         for p in other[:SHOWN]:
-            line(f"• {clip(p.title, 40)} @ {clip(p.company, 20)}  " + s.dim(clip(p.detail, 40)), 3)
+            line(f"• {clip(p.title, 40)} @ {clip(p.company, 20)}", 3)
+            why(p)
         more(len(other))
     if probation:
         line(s.warn(plural(len(probation), "site")) + " on probation: filled in and reviewed, not submitted until trusted", 1)

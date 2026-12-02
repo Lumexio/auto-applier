@@ -102,8 +102,26 @@ CREATE TABLE IF NOT EXISTS applications (
     approval_at       TEXT,
     checkpoint_step   TEXT,
     attempts          INTEGER NOT NULL DEFAULT 0,
+    decision_reason   TEXT,               -- plain-language outcome (decisions.explain): "Waiting for login", "Application confirmed"
+    decision_screenshot TEXT,             -- picture taken during this attempt, e.g. applications/<job>/failure.png
     UNIQUE(job_id)
 );
+
+-- Postings stage 2 dropped before they were queued, and why ("Salary below minimum", "Location ineligible"). One row per posting,
+-- forgotten after 30 days unseen (StateStore.log_stage2_drop).
+CREATE TABLE IF NOT EXISTS stage2_drops (
+    apply_url_canon   TEXT PRIMARY KEY,
+    title             TEXT NOT NULL,
+    company           TEXT NOT NULL,
+    apply_url         TEXT NOT NULL,
+    reason_key        TEXT NOT NULL,
+    reason            TEXT NOT NULL,
+    detail            TEXT,
+    first_seen_at     TEXT NOT NULL,
+    last_seen_at      TEXT NOT NULL,
+    seen_count        INTEGER NOT NULL DEFAULT 1
+);
+CREATE INDEX IF NOT EXISTS idx_stage2_drops_seen ON stage2_drops(last_seen_at DESC);
 CREATE INDEX IF NOT EXISTS idx_apps_status   ON applications(status);
 CREATE INDEX IF NOT EXISTS idx_apps_started  ON applications(started_at DESC);
 

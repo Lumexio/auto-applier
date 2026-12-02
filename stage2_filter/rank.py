@@ -81,6 +81,12 @@ def stage2_run(
 
     candidates: list[dict[str, Any]] = []
 
+    drops: list[tuple[dict[str, Any], str, str]] = []
+
+    def dropped(job: dict[str, Any], reason_key: str, detail: str = "") -> None:
+        """Note why a posting was dropped; written to stage2_drops in one batch after the loop (for the dashboards and the digest)."""
+        drops.append((job, reason_key, detail or ""))
+
     for job in raw_jobs:
         # Validate minimal record
         if not job.get("apply_url") or not job.get("title") or not job.get("company"):
@@ -95,14 +101,18 @@ def stage2_run(
 
         if is_excluded(job, profile):
             diag.removed_exclusions += 1
+            dropped(job, "excluded")
             continue
 
         if is_scam(job, scam_heuristics):
             diag.removed_scam += 1
+            dropped(job, "scam")
             continue
 
         if not salary_ok(job, profile):
             diag.removed_salary += 1
+            pay = "-".join(str(job[k]) for k in ("salary_min", "salary_max") if job.get(k))
+            dropped(job, "salary", f"posted {pay}; your minimum is {profile.get('min_salary')}")
             continue
 
         relevant, _why = title_relevance(job, profile)
@@ -113,6 +123,7 @@ def stage2_run(
         why_not_here = location_verdict(job, candidate, location_cfg)
         if why_not_here:
             diag.removed_location += 1
+            dropped(job, "location", why_not_here)
             if len(diag.location_examples) < MAX_LOCATION_EXAMPLES:
                 diag.location_examples.append(f"{job['title']} @ {job['company']} [{job.get('location') or '-'}]: {why_not_here}")
             continue
@@ -123,6 +134,12 @@ def stage2_run(
             continue
 
         candidates.append(job)
+
+    if drops and state is not None and hasattr(state, "log_stage2_drops"):
+        try:
+            state.log_stage2_drops(drops)
+        except Exception as e:                                       # a locked or broken log must never stop the cycle
+            print(f"[Stage 2] Could not log {len(drops)} dropped posting(s) ({type(e).__name__}: {e}).")
 
     # De-duplication
     deduped_jobs, duplicates = dedupe(candidates)

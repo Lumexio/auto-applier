@@ -7,9 +7,12 @@ import hashlib
 import os
 import socket
 import sqlite3
-from datetime import datetime, timezone
+import time
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Generator
+
+from decisions import DROP_REASONS, explain
 
 # An application in one of these states must never be started again automatically:
 # the posting was (or may have been) applied to, or a human has to look at it first.
@@ -24,11 +27,33 @@ def utc_now() -> str:
 
 
 class ApplicationTransaction:
-    def __init__(self, state: StateStore, job_id: str, run_id: int, mode: str):
+    # The pictures stage 3 keeps in a job's folder, most telling first: what the page showed when it went wrong, then the filled-in form.
+    EVIDENCE_PICTURES = ("failure.png", "form_snapshot.png")
+
+    def __init__(self, state: StateStore, job_id: str, run_id: int, mode: str, evidence_dir: str | Path | None = None):
         self.state = state
         self.job_id = job_id
         self.run_id = run_id
         self.mode = mode
+        self.evidence_dir = Path(evidence_dir) if evidence_dir else None
+        self.opened_at = time.time()
+
+    def _picture(self) -> str | None:
+        """The picture taken during *this* attempt (an older attempt's would show the wrong page), as a forward-slash path, or None."""
+        if self.evidence_dir is None:
+            return None
+        for name in self.EVIDENCE_PICTURES:
+            path = self.evidence_dir / name
+            try:
+                if path.is_file() and path.stat().st_mtime >= self.opened_at - 2:
+                    try:
+                        path = path.resolve().relative_to(Path.cwd().resolve())
+                    except ValueError:
+                        pass
+                    return path.as_posix()
+            except OSError:
+                continue
+        return None
 
     def mark(
         self,
@@ -44,10 +69,13 @@ class ApplicationTransaction:
         # Every transition *into* in_progress is one attempt; a retry also restarts the
         # staleness clock so an old row cannot look stale the moment it is retried.
         starts_attempt = 1 if status == "in_progress" else 0
+        reason = explain(status, error_code, error)
+        picture = None if status == "in_progress" else self._picture()
         self.state.conn.execute(
             """
-            INSERT INTO applications(job_id, run_id, status, mode, ats, ats_id, started_at, submitted_at, finished_at, error_code, error_message, attempts)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            INSERT INTO applications(job_id, run_id, status, mode, ats, ats_id, started_at, submitted_at, finished_at, error_code, error_message, attempts,
+                                     decision_reason, decision_screenshot)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(job_id) DO UPDATE SET
                 run_id = excluded.run_id,
                 status = excluded.status,
@@ -58,9 +86,12 @@ class ApplicationTransaction:
                 finished_at = excluded.finished_at,
                 error_code = excluded.error_code,
                 error_message = excluded.error_message,
-                attempts = applications.attempts + ?
+                attempts = applications.attempts + ?,
+                decision_reason = excluded.decision_reason,
+                decision_screenshot = excluded.decision_screenshot
             """,
-            (self.job_id, self.run_id, status, self.mode, ats, ats_id, now, sub_at, fin_at, error_code, error, starts_attempt, starts_attempt),
+            (self.job_id, self.run_id, status, self.mode, ats, ats_id, now, sub_at, fin_at, error_code, error, starts_attempt,
+             reason, picture, starts_attempt),
         )
         self.state.conn.commit()
 
@@ -106,17 +137,38 @@ class StateStore:
         # Jobs queued before the composite priority existed keep their old order: priority starts as the skill score.
         ("jobs", "priority", "REAL", "UPDATE jobs SET priority = score"),
         ("jobs", "rank_explanation", "TEXT", None),
+        # Plain-language outcome (decisions.explain) and the picture of this attempt; old rows get their reason backfilled below.
+        ("applications", "decision_reason", "TEXT", None),
+        ("applications", "decision_screenshot", "TEXT", None),
     )
 
     def _migrate(self) -> None:
         """Bring a database created by an older schema up to date."""
+        added: set[tuple[str, str]] = set()
         for table, column, ddl, backfill in self._COLUMN_MIGRATIONS:
             cols = {row["name"] for row in self.conn.execute(f"PRAGMA table_info({table})")}
             if cols and column not in cols:
-                self.conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {ddl}")
+                try:
+                    self.conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {ddl}")
+                except sqlite3.OperationalError as e:            # another process (daemon / dashboard) added it a moment ago
+                    if "duplicate column" not in str(e).lower():
+                        raise
+                    continue
+                added.add((table, column))
                 if backfill:
                     self.conn.execute(backfill)
+        # Every start, not only the one that added the column: a backfill cut short by a crash is finished next time. Cheap when done.
+        if self.conn.execute("SELECT 1 FROM applications WHERE decision_reason IS NULL LIMIT 1").fetchone():
+            self._explain_applications("decision_reason IS NULL")
         self.conn.commit()
+
+    def _explain_applications(self, where: str, args: tuple = ()) -> None:
+        """Write the plain-language reason (decisions.explain) on the application rows matching ``where``. The caller commits."""
+        rows = self.conn.execute(f"SELECT job_id, status, error_code, error_message FROM applications WHERE {where}", args).fetchall()
+        self.conn.executemany(
+            "UPDATE applications SET decision_reason = ? WHERE job_id = ?",
+            [(explain(r["status"], r["error_code"], r["error_message"]), r["job_id"]) for r in rows],
+        )
 
     @classmethod
     def from_connection(cls, conn: sqlite3.Connection) -> StateStore:
@@ -313,6 +365,48 @@ class StateStore:
         )
         self.conn.commit()
 
+    # ---- Stage 2 drop log -----------------------------------------------------
+
+    DROP_LOG_DAYS = 30
+
+    def log_stage2_drops(self, drops: list[tuple[dict[str, Any], str, str]]) -> None:
+        """Remember why stage 2 dropped postings, as ``(job, reason_key, detail)``: one row per posting (seen again in a later cycle =
+        counted, not duplicated), forgotten after ``DROP_LOG_DAYS`` days unseen. One short write and one commit for the whole batch,
+        so the cycle never holds the database's write lock while it filters; on failure nothing is half-written."""
+        now = utc_now()
+        rows = []
+        for job, reason_key, detail in drops:
+            url = str(job.get("apply_url") or "")
+            canon = str(job.get("apply_url_canon") or url.split("?")[0])
+            if canon:
+                rows.append((canon, str(job.get("title") or "")[:200], str(job.get("company") or "")[:200], url[:1000], reason_key,
+                             DROP_REASONS.get(reason_key, reason_key), str(detail or "")[:300], now, now))
+        cutoff = (datetime.now(timezone.utc) - timedelta(days=self.DROP_LOG_DAYS)).isoformat()
+        try:
+            self.conn.executemany(
+                """
+                INSERT INTO stage2_drops(apply_url_canon, title, company, apply_url, reason_key, reason, detail, first_seen_at, last_seen_at, seen_count)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
+                ON CONFLICT(apply_url_canon) DO UPDATE SET
+                    title = excluded.title, company = excluded.company, apply_url = excluded.apply_url, reason_key = excluded.reason_key,
+                    reason = excluded.reason, detail = excluded.detail, last_seen_at = excluded.last_seen_at, seen_count = stage2_drops.seen_count + 1
+                """,
+                rows,
+            )
+            self.conn.execute("DELETE FROM stage2_drops WHERE last_seen_at < ?", (cutoff,))
+            self.conn.commit()
+        except sqlite3.Error:
+            self.conn.rollback()
+            raise
+
+    def log_stage2_drop(self, job: dict[str, Any], reason_key: str, detail: str = "") -> None:
+        self.log_stage2_drops([(job, reason_key, detail)])
+
+    def stage2_drops(self, since: str | None = None) -> list[dict[str, Any]]:
+        """Postings stage 2 dropped (newest first), optionally only those seen since an ISO timestamp."""
+        sql = "SELECT * FROM stage2_drops" + (" WHERE last_seen_at >= ?" if since else "") + " ORDER BY last_seen_at DESC, company"
+        return [dict(r) for r in self.conn.execute(sql, (since,) if since else ()).fetchall()]
+
     def get_pending_jobs(self) -> list[dict[str, Any]]:
         """Pending jobs, highest composite priority first (skill score breaks ties)."""
         cur = self.conn.execute("SELECT * FROM jobs WHERE status = 'pending' ORDER BY COALESCE(priority, score) DESC, score DESC")
@@ -362,14 +456,17 @@ class StateStore:
             """,
             (utc_now(), f"-{int(minutes)} minutes"),
         )
+        if cur.rowcount:
+            self._explain_applications("status = 'needs_review' AND error_message LIKE 'interrupted:%'")
         self.conn.commit()
         return cur.rowcount
 
     # ---- Applications -------------------------------------------------------
 
     @contextlib.contextmanager
-    def transaction(self, job_id: str, run_id: int, mode: str = "autonomous") -> Generator[ApplicationTransaction, None, None]:
-        tx = ApplicationTransaction(self, job_id, run_id, mode)
+    def transaction(self, job_id: str, run_id: int, mode: str = "autonomous",
+                    evidence_dir: str | Path | None = None) -> Generator[ApplicationTransaction, None, None]:
+        tx = ApplicationTransaction(self, job_id, run_id, mode, evidence_dir=evidence_dir)
         tx.mark("in_progress")
         try:
             yield tx
@@ -645,11 +742,13 @@ class StateStore:
             f"""
             UPDATE applications
                SET status = 'submitted', submitted_at = COALESCE(submitted_at, ?), finished_at = ?, error_code = NULL,
-                   error_message = 'applied by hand (marked in the web interface)', approved_by_user = 1, approval_at = ?
+                   error_message = 'applied by hand (marked in the web interface)', approved_by_user = 1, approval_at = ?,
+                   decision_screenshot = NULL
              WHERE job_id = ? AND status IN ({marks})
             """,
             (now, now, now, job_id, *self._DECIDABLE),
         )
+        self._explain_applications("job_id = ?", (job_id,))
         self.conn.commit()
         return cur.rowcount > 0
 
@@ -657,9 +756,11 @@ class StateStore:
         """Never apply to this posting: a skip with a reason code is final (``is_already_submitted`` keeps it out of every queue)."""
         marks = ",".join("?" for _ in self._DECIDABLE)
         cur = self.conn.execute(
-            f"UPDATE applications SET status = 'skipped', error_code = 'declined', error_message = ?, finished_at = ? WHERE job_id = ? AND status IN ({marks})",
+            f"UPDATE applications SET status = 'skipped', error_code = 'declined', error_message = ?, finished_at = ?, decision_screenshot = NULL "
+            f"WHERE job_id = ? AND status IN ({marks})",
             (reason[:300], utc_now(), job_id, *self._DECIDABLE),
         )
+        self._explain_applications("job_id = ?", (job_id,))
         self.conn.commit()
         return cur.rowcount > 0
 
@@ -711,6 +812,7 @@ class StateStore:
             """,
             (now, now, ("confirmed on a later look: " + evidence)[:300], job_id),
         )
+        self._explain_applications("job_id = ?", (job_id,))
         self.conn.commit()
         return cur.rowcount > 0
 
@@ -860,6 +962,7 @@ class StateStore:
             "UPDATE applications SET status = 'skipped', error_code = 'not_a_fit', error_message = ?, finished_at = ? WHERE job_id = ?",
             (message[:300], utc_now(), job_id),
         )
+        self._explain_applications("job_id = ?", (job_id,))
         self.conn.commit()
         return cur.rowcount > 0
 

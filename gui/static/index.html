@@ -421,6 +421,7 @@ function jobCard(p, choices, careful) {
   return h("div", { class: "card" },
     h("div", { class: "row" }, h("div", { class: "grow" }, who(p), " ", link(p.url, "Open the posting ↗")),
       p.site ? h("span", { class: "chip" }, p.site) : null, p.when ? h("span", { class: "muted small" }, ago(p.when)) : null),
+    p.reason ? h("div", { class: "small" }, h("b", {}, "Why: "), p.reason) : null,
     p.detail ? h("div", { class: "muted small" }, p.detail) : null,
     h("div", { class: "actions" }, buttons, detailsBtn(p.job_id)));
 }
@@ -537,6 +538,9 @@ async function openJob(jobId) {
   const kids = [];
   const meta = [app.status ? h("span", { class: "chip" }, app.status.replace("_", " ")) : null, app.error_code ? h("span", { class: "chip" }, app.error_code) : null,
     job.location ? h("span", { class: "chip" }, job.location) : null, job.ats ? h("span", { class: "chip" }, job.ats) : null];
+  if (d.reason) kids.push(h("p", {}, h("b", {}, "Why: "), d.reason,
+    d.decision_picture ? h("span", {}, "  ", h("a", { href: fileUrl(jobId, d.decision_picture), target: "_blank", rel: "noopener" }, "See the picture ↗")) : null));
+  if (d.rank_explanation) kids.push(h("p", { class: "small muted" }, h("b", {}, "Ranked: "), d.rank_explanation));
   if (app.error_message) kids.push(h("p", {}, h("b", {}, "What happened: "), app.error_message));
   if (d.fit) {
     kids.push(h("h2", {}, "Fit"), h("p", { class: "small" }, `${d.fit.verdict || "?"} at ${pct(d.fit.score)} (${d.fit.model || "?"}). ${d.fit.summary || ""}`));
