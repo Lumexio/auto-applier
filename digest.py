@@ -27,6 +27,7 @@ from typing import Any
 from urllib.parse import urlparse
 
 from decisions import explain
+from resume_login import WAITING_WHERE         # the same jobs "Sign in and continue" offers (resume_login imports only the stdlib here)
 
 MAX_DAYS = 365
 TOP_MATCHES = 3
@@ -144,12 +145,11 @@ def _actions(conn: sqlite3.Connection) -> list[dict[str, Any]]:
         [_clean(r["text"]) for r in questions[:5]])
 
     walls: dict[str, int] = {}
-    for r in _rows(conn, """
-            SELECT j.apply_url FROM applications a LEFT JOIN jobs j ON j.id = a.job_id
-             WHERE a.status = 'skipped' AND a.error_message LIKE 'Login required%'"""):
+    for r in _rows(conn, f"SELECT j.apply_url FROM applications a LEFT JOIN jobs j ON j.id = a.job_id WHERE {WAITING_WHERE}"):
         walls[_domain(r["apply_url"])] = walls.get(_domain(r["apply_url"]), 0) + 1
     jobs_behind = sum(walls.values())
-    add("login", jobs_behind, _plural(jobs_behind, "job") + " behind a login wall", "gui.bat → Setup → Job-site logins → Connect",
+    add("login", jobs_behind, _plural(jobs_behind, "job") + " behind a login wall",
+        'gui.bat → Activity → "Sign in and continue" on the job (or python daemon.py --resume-login <job_id>)',
         [f"{site} ({_plural(n, 'job')})" for site, n in sorted(walls.items(), key=lambda kv: (-kv[1], kv[0]))])
 
     def count(sql: str) -> int:
@@ -165,9 +165,16 @@ def _actions(conn: sqlite3.Connection) -> list[dict[str, Any]]:
         "", "python pending.py")
     add("probation", count("SELECT COUNT(*) FROM applications WHERE status = 'needs_review' AND error_code = 'probation'"),
         "", "python sites.py list")
+    # Steps only a person can take: a code the site emailed you, an account to create on the employer's site.
+    add("manual_step", count("SELECT COUNT(*) FROM applications WHERE status = 'needs_review' AND error_code IN ('verification_code', 'account_required')"),
+        "", "python pending.py")
+    add("assisted", count("SELECT COUNT(*) FROM applications WHERE status = 'needs_review' AND error_code = 'assisted_approval'"),
+        "", "python pending.py")
     labels = {"fit": ("job", " where the fit models disagree"), "outreach": ("message", " to recruiters awaiting your OK"),
               "apply_by_hand": ("job", " to apply for by hand on the company's site"), "verify": ("job", " to check by hand (a run was cut off)"),
-              "probation": ("job", " held on a site still on probation")}
+              "probation": ("job", " held on a site still on probation"),
+              "manual_step": ("job", " waiting on a step only you can do (an emailed code, a new account)"),
+              "assisted": ("job", " filled in but not sent: assisted mode had nobody to approve them")}
     for a in out:
         if a["kind"] in labels:
             noun, rest = labels[a["kind"]]

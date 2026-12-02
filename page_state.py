@@ -140,6 +140,7 @@ class Action:
     frame: int = 0
     category: str = "other"
     near: str = ""                              # the text around an upload button, e.g. "Resume/CV * Upload"
+    on_form_page: bool = True                   # set by classification: did the page show form fields? (unknown: assume it did)
 
 
 @dataclass
@@ -244,6 +245,15 @@ _BACK = re.compile(r"^(back|previous|go back|cancel|close|dismiss|no|exit|skip)\
 _JUMP = re.compile(r"^(skip to\b.*|skip (navigation|nav|links)|(open|close) jump menu)$", re.IGNORECASE)
 
 SAFE_CATEGORIES = ("apply", "next", "review", "submit", "other")
+
+
+def cannot_send(a: Any) -> bool:
+    """True for a click that cannot send an application: a cookie-banner button, or the "Apply" that opens the form on a page that
+    shows no form fields yet. Crash recovery does not count these as moving the form forward (PlaywrightSession.click_action), so an
+    attempt that died right after them is simply tried again. An "Apply" on a page that already shows a form is NOT exempt: some
+    sites put the button that sends the form outside the <form> element."""
+    category = str(getattr(a, "category", "") or "")
+    return category.startswith("cookie_") or (category == "apply" and not getattr(a, "on_form_page", True))
 
 
 def classify_action(a: Action, page_has_form: bool, cookie_banner: bool = False) -> str:
@@ -370,6 +380,7 @@ def build_snapshot(raw_frames: list[dict[str, Any]], questions: list[Question]) 
     banner = bool(re.search(r"cookie|consent", snap.text, re.IGNORECASE))
     for a in snap.actions:
         a.category = classify_action(a, has_form, banner)
+        a.on_form_page = has_form
     snap.page_type = classify_page(snap)
     return snap
 

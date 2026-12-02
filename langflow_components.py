@@ -346,7 +346,7 @@ class AutoApplierComponent(Component):
             with open_store(cfg) as store:
                 run_id = store.start_run("stage3", "langflow", None)
                 try:
-                    stage3_run(jobs, prof, state=store, run_id=run_id, config=cfg)
+                    stage3_run(jobs, prof, state=store, run_id=run_id, config=cfg, interactive=False)   # a node cannot ask "Submit?"
                     store.finish_run(run_id, "completed")
                 except Exception as e:
                     store.finish_run(run_id, "failed", error=str(e)[:300])

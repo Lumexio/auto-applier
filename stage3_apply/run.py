@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import random
 import re
+import sys
 import time
 from pathlib import Path
 from typing import Any, Callable
@@ -95,7 +96,9 @@ class PlaywrightSession:
         self.settle_ms = 700                               # how long a click's consequences get to land before the page is read again
         # Called before any click that can move a form forward (click / click_action; ticking a box or picking an option cannot).
         # Stage 3 points it at the attempt's ``stamp_advanced`` so crash recovery knows a "Continue" or "Review and submit" -- which on
-        # some sites sends the application -- may have been pressed, and never retries such an attempt.
+        # some sites sends the application -- may have been pressed, and never retries such an attempt. The agent's clicks that cannot
+        # send anything (a cookie banner, the "Apply" that opens the form: page_state.cannot_send) are not stamped; a click by selector
+        # from a site handler always is (nothing tells what that button does), so an attempt that died after one is parked for you.
         self.before_advance: Callable[[], None] | None = None
         self._wire(page)
         if context is not None:
@@ -352,7 +355,10 @@ class PlaywrightSession:
 
     def click_action(self, action: Any) -> None:
         """Click a button/link the last snapshot tagged, adopting a new tab if the click opened one."""
-        self._advancing()
+        from page_state import cannot_send
+
+        if not cannot_send(action):
+            self._advancing()
         self._remember_pages()
         loc = self._frame(getattr(action, "frame", 0)).locator(f'[data-aa-act="{action.id}"]').first
         try:
@@ -696,6 +702,26 @@ def _pause_between_applications(rate_cfg: dict[str, Any], should_stop: Callable[
         time.sleep(min(1.0, max(0.0, deadline - time.monotonic())))
 
 
+ASSISTED_NO_TERMINAL = ("Assisted mode: the form was filled in, but nobody was at a terminal to approve sending it, so it was not sent. "
+                        "It is not retried: apply by hand from the posting. To approve submits as they come, run python daemon.py in a "
+                        "terminal.")
+
+
+def _stdin_is_terminal() -> bool:
+    try:
+        return bool(sys.stdin) and sys.stdin.isatty()
+    except (AttributeError, ValueError, OSError):        # no stdin, or a closed one
+        return False
+
+
+def _ask_to_submit(job: dict[str, Any]) -> str | None:
+    """Assisted mode's question at the terminal: the answer, lower-cased, or None when nothing can answer (stdin closed)."""
+    try:
+        return input(f"Form pre-filled for {job.get('title')} @ {job.get('company')}. Submit? [y/N/s]: ").strip().lower()
+    except (EOFError, OSError):
+        return None
+
+
 def stage3_run(
     jobs: list[dict[str, Any]],
     profile: dict[str, Any],
@@ -704,11 +730,14 @@ def stage3_run(
     config: dict[str, Any] | None = None,
     should_stop: Callable[[], bool] | None = None,
     on_tick: Callable[[], None] | None = None,
+    interactive: bool | None = None,
 ) -> None:
     """Apply to ``jobs``.
 
     ``should_stop`` is polled between jobs so the daemon can shut down cleanly instead of being
     killed mid-application; ``on_tick`` is called once per job (the daemon uses it as a heartbeat).
+    ``interactive`` says whether someone is at a terminal to approve each submit in assisted mode (default: whether stdin is one).
+    Without one (the GUI, Langflow, a daemon started in the background) an assisted job is parked for you instead of sent.
     """
     if not jobs:
         print("[Stage 3] No jobs to apply.")
@@ -718,6 +747,7 @@ def stage3_run(
     stage3_cfg = cfg.get("stage3", {})
     mode = resolve_mode(profile, stage3_cfg)
     is_dry_run = mode == "dry_run"
+    can_ask = _stdin_is_terminal() if interactive is None else bool(interactive)
     max_attempts = stage3_cfg.get("max_attempts", 3)
     if is_dry_run:
         print("[Stage 3] DRY RUN: forms are prepared and screenshotted but nothing is submitted or recorded as an application.")
@@ -890,7 +920,12 @@ def stage3_run(
 
                     if mode == "assisted":
                         # Human approval hook
-                        user_ok = input(f"Form pre-filled for {job['title']} @ {job['company']}. Submit? [y/N/s]: ").strip().lower()
+                        user_ok = _ask_to_submit(job) if can_ask else None
+                        if user_ok is None:                         # nobody at a terminal to ask: park it, never send unapproved
+                            print(f"[Stage 3] Assisted mode but no terminal to approve {job['title']}: parked for you, not sent.")
+                            if tx:
+                                tx.mark("needs_review", ats=handler.name, error=ASSISTED_NO_TERMINAL, error_code="assisted_approval")
+                            continue
                         if user_ok != "y":
                             if tx:
                                 tx.mark("skipped", ats=handler.name)

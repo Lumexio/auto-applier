@@ -132,7 +132,9 @@ class ApplicationTransaction:
 
     def stamp_advanced(self) -> None:
         """Called before any click that can move the form forward (PlaywrightSession.before_advance). Some sites send the application
-        from a "Continue" or "Review and submit", so after this a crash is never retried. Written once per attempt."""
+        from a "Continue" or "Review and submit", so after this a crash is never retried. Written once per attempt. Not called for the
+        agent's clicks that cannot send anything (a cookie banner, the "Apply" that opens the form: page_state.cannot_send); a site
+        handler's click by selector always calls it."""
         if getattr(self, "_advanced", False):
             return
         self.state.conn.execute("UPDATE applications SET advanced_at = ? WHERE job_id = ?", (utc_now(), self.job_id))
@@ -588,8 +590,9 @@ class StateStore:
 
         * the submit click was stamped -> ``unconfirmed``: it may have gone through, so it is never retried; reverify.py looks at
           the posting later and upgrades it to ``submitted`` when the site shows the application;
-        * nothing was clicked forward at all (no ``advanced_at``), and the attempt recorded its target (so it is from a version that
-          stamps clicks) -> nothing can have been sent: ``failed``/``interrupted``, tried again next cycle. The attempt still counts,
+        * nothing was clicked forward at all (no ``advanced_at``: at most a cookie banner or the "Apply" that opens the form), and
+          the attempt recorded its target (so it is from a version that stamps clicks) -> nothing can have been sent:
+          ``failed``/``interrupted``, tried again next cycle. The attempt still counts,
           so a posting that kills the run every time stops after ``max_attempts``;
         * anything else -> the outcome is unknown (a "Continue" or "Review and submit" may have sent it, or an older version wrote
           the row): parked as ``needs_review`` for you, never retried.

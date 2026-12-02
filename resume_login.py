@@ -125,11 +125,17 @@ def ticket(store: Any, job_id: str) -> dict[str, Any]:
     return {"job": job, "login_url": web_address(row["login_url"]) or target, "target_url": target, "step": row["checkpoint_step"] or ""}
 
 
-def continue_job(cfg: dict[str, Any], profile: dict[str, Any], store: Any, job_id: str) -> str:
-    """Run that one job through the normal stage 3, right now. Returns the plain-language outcome."""
-    from stage3_apply.run import stage3_run
+def continue_job(cfg: dict[str, Any], profile: dict[str, Any], store: Any, job_id: str, *, interactive: bool | None = None) -> str:
+    """Run that one job through the normal stage 3, right now. Returns the plain-language outcome.
+
+    ``interactive`` False (the GUI's window): nobody can answer assisted mode's "Submit?" at a terminal, so in that mode the job is
+    not run at all and stays waiting for a sign-in (your session is saved) instead of being filled in and parked unsent."""
+    from stage3_apply.run import resolve_mode, stage3_run
 
     t = ticket(store, job_id)
+    if interactive is False and resolve_mode(profile, cfg.get("stage3") or {}) == "assisted":
+        return ("Not continued: assisted mode asks you to approve each submit at a terminal. Your sign-in is saved; run "
+                f"python daemon.py --resume-login {job_id} in a terminal")
     job = {**t["job"], "apply_url": t["target_url"]}
 
     def state_of_row() -> tuple:
@@ -139,7 +145,7 @@ def continue_job(cfg: dict[str, Any], profile: dict[str, Any], store: Any, job_i
     before = state_of_row()
     run_id = store.start_run("stage3", "resume-login", None)
     try:
-        stage3_run([job], profile, state=store, run_id=run_id, config=cfg)
+        stage3_run([job], profile, state=store, run_id=run_id, config=cfg, interactive=interactive)
         store.finish_run(run_id, "completed")
     except Exception as e:
         store.finish_run(run_id, "failed", error=str(e)[:300])
@@ -208,7 +214,7 @@ def continue_in_project(root: str | Path, db_path: str | Path, job_id: str) -> s
             cwd = os.getcwd()
             os.chdir(root)                                   # applications/<job> and the browser profile are relative to the project
             try:
-                return continue_job(cfg, profile, store, job_id)
+                return continue_job(cfg, profile, store, job_id, interactive=False)     # a window, not a terminal: nobody to ask
             except ValueError as e:
                 return f"Not continued: {e}."
             finally:

@@ -69,6 +69,7 @@ _NEEDS_REVIEW_CODES = {
     "salary_review": "Salary not confirmed — check before applying",
     "location_review": "Location not confirmed — check before applying",
     "stopped": "Stopped before submitting",
+    "assisted_approval": "Not sent: assisted mode had nobody to approve it",
 }
 
 
