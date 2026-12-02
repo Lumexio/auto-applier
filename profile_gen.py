@@ -163,7 +163,7 @@ def parse_resume_to_profile(
             ),
             "portfolio_url": contact["portfolio"],
         },
-        "max_applications_per_day": 0,                    # 0 = no daily cap (see limits.py); put a number here to cap yourself
+        "max_applications_per_day": 0,                    # 0 = no daily cap (see apply_limits.py); put a number here to cap yourself
         "max_applications_per_domain_per_hour": 5,
         "mode": mode,
         "auto_apply_allowlist": [],

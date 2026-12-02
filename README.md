@@ -323,7 +323,7 @@ To start completely fresh, stop the daemon and delete `state.db*`. This also for
 | `agent_skills.py`, `skills/` | Procedures the agent loads for pages it does not recognise (add yours in `me/skills/`) |
 | `reverify.py` | The second look at applications that were sent but never confirmed |
 | `llm_client.py` | The local-model client: roles, fallbacks, the circuit breaker for failing models |
-| `state.py`, `schema.sql`, `sites.py`, `limits.py` | SQLite state, migrations, site trust (probation), the daily-cap rule |
+| `state.py`, `schema.sql`, `sites.py`, `apply_limits.py` | SQLite state, migrations, site trust (probation), the daily-cap rule |
 | `fit.py`, `fit_review.py` | Model fit scoring (facts check, second opinion) and the command to overrule it |
 | `api.py` | Local REST API |
 | `gui/`, `gui.bat` | The web interface for what needs a person (standard library only: `service.py` is what the buttons do, `server.py` the local HTTP side, `static/index.html` the page) |
@@ -522,7 +522,7 @@ They need neither Ollama nor an internet connection; tests that need a Playwrigh
   the bot opens the oldest ones and, when the posting now says you applied ("Applied 2 days ago", "See application
   status"), records them as `submitted`. It only reads the page (no click, no form, no CAPTCHA), believes nothing from a
   sign-in page or another posting, looks a few times a day apart and then leaves it to you. See `python reverify.py status`.
-- **Rate limits**: no daily cap by default, so the daemon keeps applying every cycle for as long as it runs (set `stage3.rate_limit.global_per_day`, or `max_applications_per_day` in your profile, to add one), a per-domain hourly cap that paces each site, and randomised delays. One rule in `limits.py` decides the cap for the filter, the applier and the dashboards.
+- **Rate limits**: no daily cap by default, so the daemon keeps applying every cycle for as long as it runs (set `stage3.rate_limit.global_per_day`, or `max_applications_per_day` in your profile, to add one), a per-domain hourly cap that paces each site, and randomised delays. One rule in `apply_limits.py` decides the cap for the filter, the applier and the dashboards.
 - **Verification**: "submitted" requires evidence from the page (a confirmation message or URL), not just a click.
 - **Crash-safe**: single-instance lock, graceful shutdown on Ctrl+C / system shutdown, interrupted applications
   are parked for review rather than guessed at.

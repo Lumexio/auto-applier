@@ -1,4 +1,4 @@
-"""No daily application cap: one rule (limits.py) shared by the filter, the applier and the dashboards; per-site pacing stays."""
+"""No daily application cap: one rule (apply_limits.py) shared by the filter, the applier and the dashboards; per-site pacing stays."""
 
 from __future__ import annotations
 
@@ -11,8 +11,8 @@ from unittest.mock import patch
 
 import yaml
 
-import limits
-from limits import daily_cap, describe, resolve_daily_cap
+import apply_limits as limits
+from apply_limits import daily_cap, describe, resolve_daily_cap
 from stage2_filter.rank import stage2_run
 from stage3_apply.ratelimit import RateLimiter
 from stage3_apply.run import stage3_run
@@ -68,7 +68,7 @@ def test_the_limiter_never_blocks_on_the_day_without_a_cap_but_still_paces_each_
         memory.record(f"https://m{i}.test/x", str(i))
     assert memory.blocked_reason("https://new.test/x") is None
     assert RateLimiter(state=None, per_day=2).blocked_reason("https://new.test/x") is None
-    assert RateLimiter(state=None, per_day=0).blocked_reason("https://new.test/x") == "daily"     # (0 given straight to the limiter is a cap of zero; limits.py maps 0 to None)
+    assert RateLimiter(state=None, per_day=0).blocked_reason("https://new.test/x") == "daily"     # (0 given straight to the limiter is a cap of zero; apply_limits.py maps 0 to None)
 
 
 def card_jobs(n):

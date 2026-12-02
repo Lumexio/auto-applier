@@ -256,12 +256,12 @@ def test_the_data_layer_needs_nothing_but_the_standard_library():
         }
 
     allowed = set(sys.stdlib_module_names) | {"yaml"}
-    # The project modules it may use are config_loader (so the dashboard reads config.local.yaml like everything else) and limits (so it shows
+    # The project modules it may use are config_loader (so the dashboard reads config.local.yaml like everything else) and apply_limits (so it shows
     # the same daily cap the daemon applies); each is itself nothing but the standard library and PyYAML.
     # decisions (the plain-language outcome wording) is the third, under the same rule.
-    assert imports(Path(data.__file__)) - {"config_loader", "limits", "decisions"} <= allowed, imports(Path(data.__file__)) - allowed
+    assert imports(Path(data.__file__)) - {"config_loader", "apply_limits", "decisions"} <= allowed, imports(Path(data.__file__)) - allowed
     assert imports(Path(data.__file__).parent.parent / "config_loader.py") <= allowed
-    assert imports(Path(data.__file__).parent.parent / "limits.py") <= allowed
+    assert imports(Path(data.__file__).parent.parent / "apply_limits.py") <= allowed
     assert imports(Path(data.__file__).parent.parent / "decisions.py") <= allowed
 
 

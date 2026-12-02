@@ -36,7 +36,7 @@ from .ats_handlers import (
 from .confirm import wait_for_confirmation
 from .ratelimit import RateLimiter, extract_domain
 
-import limits
+import apply_limits as limits     # (not 'limits': that name is the PyPI package Langflow needs)
 from agent import DEFAULT_AGENT_CFG
 from stage2_filter.location import DEFAULT_LOCATION_CFG, candidate_from, location_verdict
 from stage2_filter.priority import queue_order

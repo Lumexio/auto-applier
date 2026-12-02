@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Any
 
 from decisions import LIFECYCLE_STAGES, explain
-from limits import daily_cap
+from apply_limits import daily_cap
 
 OLLAMA_DEFAULT = "http://127.0.0.1:11434"
 FRESH_HEARTBEAT_S = 90          # the daemon beats every <=10 s while waiting, and once per job while working

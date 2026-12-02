@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from facts import load_facts
-from limits import daily_cap
+from apply_limits import daily_cap
 
 from .dedupe import dedupe
 from .filters import is_excluded, is_expired, is_scam, salary_ok
@@ -165,7 +165,7 @@ def stage2_run(
         job["priority"], job["rank_explanation"] = priority_for(job, profile, location_cfg, priority_cfg)
     deduped_jobs = queue_order(deduped_jobs, location_cfg)          # preferred countries first (stage2.location.preferred), best priority first within each
 
-    # Cap by daily limit * safety factor; with no daily cap (limits.py) every qualified job goes on to stage 3
+    # Cap by daily limit * safety factor; with no daily cap (apply_limits.py) every qualified job goes on to stage 3
     max_daily = daily_cap(profile, cfg.get("stage3", {}))
     cap = int(max_daily * safety_factor) if max_daily is not None else None
     if cap is not None and len(deduped_jobs) > cap:
