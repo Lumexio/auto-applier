@@ -242,19 +242,14 @@ class StateStore:
                 existing = self.conn.execute("SELECT holder_pid, holder_host FROM daemon_lock WHERE id = 1").fetchone()
                 if existing and existing["holder_host"] == host and existing["holder_pid"] != pid:
                     holder_pid = existing["holder_pid"]
-                    is_alive = False
+                    # Never a signal (on Windows os.kill(pid, 0) sends Ctrl+C), and "may not look" counts as alive (an elevated
+                    # daemon must not lose its lock), while an exited process with a handle still open somewhere counts as dead.
+                    from worker_control import process_alive
+
                     try:
-                        if os.name == "nt":
-                            import ctypes
-                            h = ctypes.windll.kernel32.OpenProcess(0x1000, False, holder_pid)
-                            if h:
-                                ctypes.windll.kernel32.CloseHandle(h)
-                                is_alive = True
-                        else:
-                            os.kill(holder_pid, 0)
-                            is_alive = True
+                        is_alive = process_alive(holder_pid)
                     except Exception:
-                        is_alive = False
+                        is_alive = True                   # cannot tell: leave the lock alone
                     if not is_alive:
                         self.conn.execute("DELETE FROM daemon_lock WHERE id = 1")
                         self.conn.commit()

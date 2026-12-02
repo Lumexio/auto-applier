@@ -7,7 +7,7 @@ import sys
 import time
 from urllib.parse import urlparse
 
-from worker_control import control, worker_pid
+from worker_control import control, process_alive, worker_pid
 from gui.setup import write_file
 import yaml
 
@@ -21,11 +21,8 @@ def status(root):
         data = json.loads((Path(root) / STATE).read_text())
     except (OSError, ValueError):
         return {'state': 'idle'}
-    if data.get('state') in ('starting', 'open', 'continuing'):
-        try:
-            os.kill(int(data['pid']), 0)
-        except (OSError, ValueError, KeyError):
-            data.update(state='error', message='The sign-in window closed. Connect again to retry.')
+    if data.get('state') in ('starting', 'open', 'continuing') and not process_alive(data.get('pid')):
+        data.update(state='error', message='The sign-in window closed. Connect again to retry.')
     return data
 
 
