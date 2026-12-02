@@ -342,6 +342,14 @@ def test_a_page_that_keeps_coming_back_stops_the_agent_even_when_every_decision_
     agent._decide = lambda snap, sig: Decision("click", snap.actions[0], "again")          # a policy that never learns
     with showing(stub):
         e = expect(AgentStop, agent.run)
+    # agent.max_retries_per_step (2): one try and two retries, then it stops (it used to take a fourth click before "stuck")
+    assert e.kind == "budget" and len(stub.clicks) == 3
+
+    stub = PageStub(snap_with(("Continue", False)))
+    agent = agent_on(stub, cfg={"max_steps": 50, "max_retries_per_step": 99})                # with retries unbounded the loop guard still ends it
+    agent._decide = lambda snap, sig: Decision("click", snap.actions[0], "again")
+    with showing(stub):
+        e = expect(AgentStop, agent.run)
     assert e.kind == "stuck" and len(stub.clicks) == 4
 
 

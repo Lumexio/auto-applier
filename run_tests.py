@@ -329,7 +329,7 @@ def main():
         ("Retrieval (BM25 + embeddings)", "test_p23_retrieval"),
         ("Search Again With Better Words", "test_p24_rewrite"),
         ("Retrieval Evaluation (rag_eval.py)", "test_p25_rag_eval"),
-        ("No Daily Cap (limits.py)", "test_p26_unlimited"),
+        ("No Daily Cap (apply_limits.py)", "test_p26_unlimited"),
         ("Preferred Places (USA and Canada first)", "test_p27_preferred_places"),
         ("Repository Hygiene (public repo)", "test_repo_hygiene"),
         ("Documentation (links and commands the guides name)", "test_docs"),

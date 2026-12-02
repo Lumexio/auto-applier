@@ -178,8 +178,9 @@ def test_persistent_context_and_langflow_components(sample_profile):
     assert flow_file.is_file(), "auto_applier_flow.json missing"
     payload = json.loads(flow_file.read_text(encoding="utf-8"))
     g = Graph.from_payload(payload)
-    assert len(g.vertices) == 5, f"Expected 5 vertices, got {len(g.vertices)}"
-    assert len(g.edges) == 4, f"Expected 4 edges, got {len(g.edges)}"
+    # every step of a daemon cycle and every tool around it (tests/test_langflow_flow.py checks what each one does)
+    assert len(g.vertices) == 14, f"Expected 14 vertices, got {len(g.vertices)}"
+    assert len(g.edges) == 8, f"Expected 8 edges, got {len(g.edges)}"
 
     # 5. Verify all node code templates compile and execute in clean sandbox
     from lfx.custom.eval import eval_custom_component_code

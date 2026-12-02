@@ -152,7 +152,7 @@ FUNNEL_LABELS = (
 def render_funnel(snap: Snapshot) -> Text:
     t = Text()
     if not snap.run:
-        return t.append("no runs yet", style="dim")
+        return _pipeline(t.append("no runs yet", style="dim"), snap)
     run = snap.run
     style = {"completed": "#5fd75f", "running": "#5fd7ff", "failed": "#ff5f5f", "halted": "#ffd75f"}.get(run.get("status", ""), "")
     t.append(f"Run #{run['id']}  ", style="bold").append(str(run.get("status")), style=style)
@@ -171,6 +171,14 @@ def render_funnel(snap: Snapshot) -> Text:
     if snap.stage3:
         t.append("Applied stage:  ", style="bold")
         t.append("  ".join(f"{n} {label(s)}" for s, n in snap.stage3.items()), style="")
+    return _pipeline(t, snap)
+
+
+def _pipeline(t: Text, snap: Snapshot) -> Text:
+    """The after-you-applied line: how many applications stand at each stage (python tracker.py to move them on)."""
+    if snap.pipeline:
+        t.append("\nAfter you applied:  ", style="bold")
+        t.append("  ".join(f"{stage} {n}" for stage, n in snap.pipeline.items()), style="")
     return t
 
 
@@ -325,6 +333,12 @@ def render_job(detail: dict[str, Any]) -> Text:
     if app.get("error_code"):
         t.append(f"  ({app['error_code']})", style="dim")
     t.append(f"   attempts {app.get('attempts', 0)}\n")
+    if detail.get("reason"):
+        t.append("Why  ", style="bold").append(clip(detail["reason"], 200) + "\n")
+    if job.get("rank_explanation"):
+        t.append("Ranked  ", style="bold").append(clip(job["rank_explanation"], 200) + "\n", style="dim")
+    if app.get("decision_screenshot"):
+        t.append("Picture  ", style="bold").append(clip(app["decision_screenshot"], 200) + "\n", style="dim")
     if app.get("error_message"):
         t.append(clip(app["error_message"], 300) + "\n", style="dim")
     if fit:
@@ -347,6 +361,13 @@ def render_job(detail: dict[str, Any]) -> Text:
             t.append("\n")
         if status in ("needs_review", "skipped") and (app.get("error_code") in ("fit_disagreement", "not_a_fit")):
             t.append(f"  decide: python fit_review.py approve|reject {str(detail.get('job_id', ''))[:20]}\n", style="dim")
+    history = detail.get("lifecycle") or []
+    if history:
+        t.append("\nAfter you applied  ", style="bold").append("python tracker.py status <job> <stage> --note \"...\"\n", style="dim")
+        for e in history:
+            what = e.get("stage", "?") if e.get("kind") == "stage" else "note"
+            t.append(f"  {str(e.get('occurred_at') or '')[:16].replace('T', ' ')}  ", style="dim").append(f"{what:10s}").append(
+                f" {clip(str(e.get('note') or ''), 160)}\n", style="dim")
     answers = detail.get("answers") or []
     if answers:
         done = [a["answered"] for a in answers if isinstance(a, dict) and "answered" in a]

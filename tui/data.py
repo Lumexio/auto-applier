@@ -17,7 +17,8 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
-from limits import daily_cap
+from decisions import LIFECYCLE_STAGES, explain
+from apply_limits import daily_cap
 
 OLLAMA_DEFAULT = "http://127.0.0.1:11434"
 FRESH_HEARTBEAT_S = 90          # the daemon beats every <=10 s while waiting, and once per job while working
@@ -169,6 +170,7 @@ class AppRow:
     error_code: str
     detail: str
     attempts: int = 0
+    reason: str = ""            # plain-language why (decisions.explain)
 
 
 @dataclass
@@ -206,6 +208,7 @@ class Snapshot:
     cap_limit: int = 0                 # 0 = no daily cap
     run: dict[str, Any] | None = None
     funnel: dict[str, int] = field(default_factory=dict)
+    pipeline: dict[str, int] = field(default_factory=dict)              # after you applied: submitted / replied / interview / rejected / offer
     stage3: dict[str, int] = field(default_factory=dict)                 # outcomes of the latest run's applications
     recent: list[AppRow] = field(default_factory=list)
     now: NowInfo | None = None
@@ -227,6 +230,7 @@ def _app_row(r: sqlite3.Row) -> AppRow:
     return AppRow(
         job_id=r["job_id"], title=r["title"] or "(unknown)", company=r["company"] or "", status=r["status"],
         site=r["ats"] or "", when=when, error_code=r["error_code"] or "", detail=detail, attempts=r["attempts"] or 0,
+        reason=explain(r["status"], r["error_code"], r["error_message"]),
     )
 
 
@@ -360,6 +364,12 @@ def _fill_from_db(snap: Snapshot, conn: sqlite3.Connection | None, cfg: dict[str
           FROM pending_questions GROUP BY question_key ORDER BY jobs DESC, question_key""")]
 
     snap.vetoes = _vetoes(conn)
+
+    if "lifecycle" in _columns(conn, "applications"):               # a database from before tracking existed has no pipeline yet
+        snap.pipeline = dict.fromkeys(LIFECYCLE_STAGES, 0)
+        for r in _rows(conn, "SELECT COALESCE(lifecycle, 'submitted') AS lifecycle, COUNT(*) AS n FROM applications WHERE status = 'submitted' GROUP BY 1"):
+            if r["lifecycle"] in snap.pipeline:
+                snap.pipeline[r["lifecycle"]] = r["n"]
 
     needed = int(((cfg.get("agent") or {}).get("probation") or {}).get("clean_runs_to_trust", 3))
     probation_on = bool(((cfg.get("agent") or {}).get("probation") or {}).get("enabled", True))
@@ -523,6 +533,19 @@ class ParkedRow:
     url: str
     kind: str          # apply (the posting sends you to the company's own site) | verify (a run was cut off: did it go through?) | other
     detail: str
+    reason: str = ""                # plain-language why (decisions.explain)
+    screenshot: str = ""            # the picture of that attempt, relative to the project (applications/<job>/failure.png)
+    rank_explanation: str = ""      # why it was queued where it was ("High priority: matches 6/7 skills ...")
+
+
+def _columns(conn: sqlite3.Connection | None, table: str) -> set[str]:
+    """Column names of ``table`` (empty when it does not exist). The dashboard opens the database read-only and never migrates it,
+    so a column added by a newer version may not be there yet."""
+    return {r["name"] for r in _rows(conn, f"PRAGMA table_info({table})")}
+
+
+def _maybe(cols: set[str], alias: str, column: str) -> str:
+    return f"{alias}.{column}" if column in cols else f"NULL AS {column}"
 
 
 def parked_for_you(root: str | Path, limit: int = 100, cfg: dict[str, Any] | None = None) -> list[ParkedRow]:
@@ -535,8 +558,10 @@ def parked_for_you(root: str | Path, limit: int = 100, cfg: dict[str, Any] | Non
     except sqlite3.Error:
         return []
     try:
-        rows = _rows(conn, """
-            SELECT a.job_id, a.error_message, j.title, j.company, COALESCE(j.apply_url, j.url) AS url
+        apps, jobs = _columns(conn, "applications"), _columns(conn, "jobs")
+        rows = _rows(conn, f"""
+            SELECT a.job_id, a.status, a.error_code, a.error_message, {_maybe(apps, 'a', 'decision_screenshot')},
+                   j.title, j.company, COALESCE(j.apply_url, j.url) AS url, {_maybe(jobs, 'j', 'rank_explanation')}
               FROM applications a LEFT JOIN jobs j ON j.id = a.job_id
              WHERE a.status = 'needs_review' AND COALESCE(a.error_code, '') NOT IN ('needs_answers', 'fit_disagreement')
              ORDER BY a.id DESC LIMIT ?""", (limit,))
@@ -546,7 +571,9 @@ def parked_for_you(root: str | Path, limit: int = 100, cfg: dict[str, Any] | Non
     for r in rows:
         detail = " ".join((r["error_message"] or "").split())
         kind = "apply" if detail.startswith("no automated submit") else "verify" if detail.startswith("interrupted") else "other"
-        out.append(ParkedRow(r["job_id"], r["title"] or "(unknown)", r["company"] or "", r["url"] or "", kind, detail))
+        out.append(ParkedRow(r["job_id"], r["title"] or "(unknown)", r["company"] or "", r["url"] or "", kind, detail,
+                             reason=explain(r["status"], r["error_code"], r["error_message"]), screenshot=r["decision_screenshot"] or "",
+                             rank_explanation=r["rank_explanation"] or ""))
     return out
 
 
@@ -580,7 +607,8 @@ def job_detail(root: str | Path, job_id: str) -> dict[str, Any]:
     root = Path(root)
     cfg = load_config(root)
     db_path = root / str((cfg.get("daemon") or {}).get("state_db", "state.db"))
-    out: dict[str, Any] = {"job_id": job_id, "app": None, "job": None, "fit": None, "answers": [], "probation": None, "steps": [], "shots": []}
+    out: dict[str, Any] = {"job_id": job_id, "app": None, "job": None, "fit": None, "answers": [], "probation": None, "steps": [], "shots": [],
+                           "lifecycle": []}
     folder = root / "applications" / safe_dirname(job_id)
     if db_path.is_file():
         try:
@@ -590,8 +618,15 @@ def job_detail(root: str | Path, job_id: str) -> dict[str, Any]:
         try:
             rows = _rows(conn, "SELECT * FROM applications WHERE job_id = ?", (job_id,))
             out["app"] = dict(rows[0]) if rows else None
-            rows = _rows(conn, "SELECT id, title, company, location, apply_url, source, score, reason, ats FROM jobs WHERE id = ?", (job_id,))
+            if out["app"]:
+                a = out["app"]
+                out["reason"] = explain(a.get("status"), a.get("error_code"), a.get("error_message"))
+            jobs = _columns(conn, "jobs")
+            rows = _rows(conn, "SELECT id, title, company, location, apply_url, source, score, reason, ats, "
+                               f"{_maybe(jobs, 'j', 'priority')}, {_maybe(jobs, 'j', 'rank_explanation')} FROM jobs j WHERE id = ?", (job_id,))
             out["job"] = dict(rows[0]) if rows else None
+            out["lifecycle"] = [dict(r) for r in _rows(        # empty when the table does not exist yet (_rows swallows the error)
+                conn, "SELECT kind, stage, note, occurred_at FROM lifecycle_events WHERE job_id = ? ORDER BY occurred_at, id", (job_id,))]
         finally:
             if conn is not None:
                 conn.close()

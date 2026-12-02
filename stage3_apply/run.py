@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import random
 import re
+import sys
 import time
 from pathlib import Path
 from typing import Any, Callable
@@ -26,6 +27,7 @@ from .ats_handlers import (
     FallbackHandler,
     FitDisputed,
     LoginRequired,
+    ManualStepRequired,
     NeedsHumanInput,
     NotAFit,
     PostingClosed,
@@ -35,9 +37,10 @@ from .ats_handlers import (
 from .confirm import wait_for_confirmation
 from .ratelimit import RateLimiter, extract_domain
 
-import limits
+import apply_limits as limits     # (not 'limits': that name is the PyPI package Langflow needs)
 from agent import DEFAULT_AGENT_CFG
-from stage2_filter.location import DEFAULT_LOCATION_CFG, candidate_from, location_verdict, prioritize
+from stage2_filter.location import DEFAULT_LOCATION_CFG, candidate_from, location_verdict
+from stage2_filter.priority import queue_order
 
 VALID_MODES = ("dry_run", "assisted", "autonomous")
 
@@ -91,12 +94,22 @@ class PlaywrightSession:
         self._pages_before: list[Any] = []
         self._opened: list[Any] = []                       # tabs the browser reports as newly opened (popups, target=_blank)
         self.settle_ms = 700                               # how long a click's consequences get to land before the page is read again
+        # Called before any click that can move a form forward (click / click_action; ticking a box or picking an option cannot).
+        # Stage 3 points it at the attempt's ``stamp_advanced`` so crash recovery knows a "Continue" or "Review and submit" -- which on
+        # some sites sends the application -- may have been pressed, and never retries such an attempt. The agent's clicks that cannot
+        # send anything (a cookie banner, the "Apply" that opens the form: page_state.cannot_send) are not stamped; a click by selector
+        # from a site handler always is (nothing tells what that button does), so an attempt that died after one is parked for you.
+        self.before_advance: Callable[[], None] | None = None
         self._wire(page)
         if context is not None:
             try:
                 context.on("page", lambda p: self._opened.append(p))
             except Exception:
                 pass
+
+    def _advancing(self) -> None:
+        if self.before_advance is not None:
+            self.before_advance()
 
     def _wire(self, page: Any) -> None:
         """A JS alert/confirm/beforeunload dialog would freeze the page for good, so answer them all."""
@@ -159,6 +172,7 @@ class PlaywrightSession:
 
     def click(self, selector: str) -> None:
         if self.page.locator(selector).count() > 0:
+            self._advancing()
             self._remember_pages()
             self.page.locator(selector).first.click()
 
@@ -341,6 +355,10 @@ class PlaywrightSession:
 
     def click_action(self, action: Any) -> None:
         """Click a button/link the last snapshot tagged, adopting a new tab if the click opened one."""
+        from page_state import cannot_send
+
+        if not cannot_send(action):
+            self._advancing()
         self._remember_pages()
         loc = self._frame(getattr(action, "frame", 0)).locator(f'[data-aa-act="{action.id}"]').first
         try:
@@ -554,6 +572,21 @@ def _hold_for_probation(
         print(f"[Probation] '{site_key}' is now trusted; {released} parked job(s) released and will be queued again.")
 
 
+def _remember_path(state: Any, handler: Any, outcome: str) -> None:
+    """After a CONFIRMED submission, keep the agent's walk so the next application on that site replays it (path_memory.py). An
+    unconfirmed, rejected or failed attempt never changes a stored path. Never raises."""
+    if outcome != "submitted" or state is None or not hasattr(handler, "walked_path"):
+        return
+    try:
+        walked = handler.walked_path()
+        if walked:
+            import path_memory
+
+            path_memory.save(state, *walked)
+    except Exception as e:
+        print(f"[Stage 3] Could not remember the application path ({type(e).__name__}: {e}).")
+
+
 def _save_failure_evidence(session: Any, app_dir: Path, kind: str, error: BaseException) -> None:
     """Keep what the page looked like when the application went wrong (failure.png and failure.json), so the failure can be judged
     without reproducing it: a CAPTCHA that was not one, a "closed" posting that is open, a sign-in wall. Never raises: the failure
@@ -669,6 +702,26 @@ def _pause_between_applications(rate_cfg: dict[str, Any], should_stop: Callable[
         time.sleep(min(1.0, max(0.0, deadline - time.monotonic())))
 
 
+ASSISTED_NO_TERMINAL = ("Assisted mode: the form was filled in, but nobody was at a terminal to approve sending it, so it was not sent. "
+                        "It is not retried: apply by hand from the posting. To approve submits as they come, run python daemon.py in a "
+                        "terminal.")
+
+
+def _stdin_is_terminal() -> bool:
+    try:
+        return bool(sys.stdin) and sys.stdin.isatty()
+    except (AttributeError, ValueError, OSError):        # no stdin, or a closed one
+        return False
+
+
+def _ask_to_submit(job: dict[str, Any]) -> str | None:
+    """Assisted mode's question at the terminal: the answer, lower-cased, or None when nothing can answer (stdin closed)."""
+    try:
+        return input(f"Form pre-filled for {job.get('title')} @ {job.get('company')}. Submit? [y/N/s]: ").strip().lower()
+    except (EOFError, OSError):
+        return None
+
+
 def stage3_run(
     jobs: list[dict[str, Any]],
     profile: dict[str, Any],
@@ -677,11 +730,14 @@ def stage3_run(
     config: dict[str, Any] | None = None,
     should_stop: Callable[[], bool] | None = None,
     on_tick: Callable[[], None] | None = None,
+    interactive: bool | None = None,
 ) -> None:
     """Apply to ``jobs``.
 
     ``should_stop`` is polled between jobs so the daemon can shut down cleanly instead of being
     killed mid-application; ``on_tick`` is called once per job (the daemon uses it as a heartbeat).
+    ``interactive`` says whether someone is at a terminal to approve each submit in assisted mode (default: whether stdin is one).
+    Without one (the GUI, Langflow, a daemon started in the background) an assisted job is parked for you instead of sent.
     """
     if not jobs:
         print("[Stage 3] No jobs to apply.")
@@ -691,6 +747,7 @@ def stage3_run(
     stage3_cfg = cfg.get("stage3", {})
     mode = resolve_mode(profile, stage3_cfg)
     is_dry_run = mode == "dry_run"
+    can_ask = _stdin_is_terminal() if interactive is None else bool(interactive)
     max_attempts = stage3_cfg.get("max_attempts", 3)
     if is_dry_run:
         print("[Stage 3] DRY RUN: forms are prepared and screenshotted but nothing is submitted or recorded as an application.")
@@ -725,7 +782,7 @@ def stage3_run(
             print(f"[Stage 3] Could not re-check the parked questions ({type(e).__name__}: {e}).")
     location_cfg = {**DEFAULT_LOCATION_CFG, **((cfg.get("stage2") or {}).get("location") or {})}
     candidate = candidate_from(facts, profile) if location_cfg["enabled"] else None
-    jobs = prioritize(jobs, location_cfg)            # stage2.location.preferred first (the queue comes out of the database by score only)
+    jobs = queue_order(jobs, location_cfg)           # stage2.location.preferred first, then highest composite priority (whoever built the list)
     fit_gate = None
     if fit_cfg["enabled"]:
         fit_gate = build_fit_gate(
@@ -790,6 +847,8 @@ def stage3_run(
                     handler_cls = FallbackHandler               # agent switched off: unknown sites are refused, not guessed at
                 handler = handler_cls(session)
                 handler.agent_cfg, handler.llm_cfg = agent_cfg, llm_cfg
+                # Reusable paths (path_memory.py): saved only after a confirmed submit; a dry run writes nothing, drift counts included.
+                handler.path_store = None if is_dry_run else state
 
                 app_dir = Path("applications") / _safe_dirname(job_id)
                 app_dir.mkdir(parents=True, exist_ok=True)
@@ -808,12 +867,14 @@ def stage3_run(
 
                 # A dry run must not touch application state: it would consume retry attempts and
                 # could block the real run later. It is recorded in the events log instead.
-                tx_ctx = state.transaction(job_id, run_id or 1, mode) if (state and not is_dry_run) else None
+                tx_ctx = state.transaction(job_id, run_id or 1, mode, evidence_dir=app_dir) if (state and not is_dry_run) else None
                 tx = None
                 submit_attempted = False
                 try:
                     if tx_ctx:
                         tx = tx_ctx.__enter__()
+                        tx.record_target(job.get("apply_url") or url)       # crash recovery: where this attempt was going
+                        session.before_advance = tx.stamp_advanced          # ... and whether anything was clicked forward
 
                     job_profile, resume_note = resume_pick.for_job(profile, job) if stage3_cfg.get("resume_per_job", True) else (profile, "")
                     if resume_note:
@@ -859,7 +920,12 @@ def stage3_run(
 
                     if mode == "assisted":
                         # Human approval hook
-                        user_ok = input(f"Form pre-filled for {job['title']} @ {job['company']}. Submit? [y/N/s]: ").strip().lower()
+                        user_ok = _ask_to_submit(job) if can_ask else None
+                        if user_ok is None:                         # nobody at a terminal to ask: park it, never send unapproved
+                            print(f"[Stage 3] Assisted mode but no terminal to approve {job['title']}: parked for you, not sent.")
+                            if tx:
+                                tx.mark("needs_review", ats=handler.name, error=ASSISTED_NO_TERMINAL, error_code="assisted_approval")
+                            continue
                         if user_ok != "y":
                             if tx:
                                 tx.mark("skipped", ats=handler.name)
@@ -880,10 +946,14 @@ def stage3_run(
                             tx.mark("needs_review", ats=handler.name, error="Stopped before submission. Prepared application was not sent.", error_code="stopped")
                         continue
                     submit_attempted = True
+                    if tx:
+                        tx.stamp_submit_click()                     # committed BEFORE the click: a crash from here on may have applied
                     res = handler.submit()
                     if not res.ok:
                         # Nothing was clicked (e.g. the posting sends you to the employer's own site).
                         submit_attempted = False
+                        if tx:
+                            tx.clear_submit_click()
                         print(f"[Stage 3] No automated submit available for {job['title']} ({res.raw.get('status')}). Parked for manual review.")
                         if tx:
                             tx.mark("needs_review", ats=handler.name, error=f"no automated submit: {res.raw.get('status', 'unknown')}")
@@ -891,7 +961,8 @@ def stage3_run(
 
                     outcome, evidence = _resolve_outcome(session, handler, job, res, baseline_url, confirm_timeout)
                     if outcome == "rejected":
-                        # The site refused the submit (visible form errors): nothing was sent, a human has to look.
+                        # The site refused the submit (visible form errors): nothing was sent, a human has to look. The click stamp
+                        # stays: the row leaves in_progress with the mark below, and "refused" is read from the page, so it may be wrong.
                         submit_attempted = False
                         print(f"[Stage 3] The form rejected the submit for {job['title']}: {evidence}")
                         if tx:
@@ -904,6 +975,7 @@ def stage3_run(
                     limiter.record(url, job_id)
                     if outcome == "submitted" and state:
                         state.record_site_submission(site_key)         # proof that this kind of site works end to end
+                    _remember_path(state, handler, outcome)
                     if outcome == "submitted":  # never tell a recruiter "I applied" for an unconfirmed attempt
                         _handle_recruiter_outreach(session, job, profile, state, job_id, app_dir, cfg, is_dry_run=False)
 
@@ -912,6 +984,13 @@ def stage3_run(
                     _save_failure_evidence(session, app_dir, "captcha", e)
                     if tx:
                         tx.mark("skipped", ats=handler.name, error=f"CAPTCHA encountered: {e}"[:300])
+                except ManualStepRequired as e:
+                    # A verification code sent to your email, a new account to create: only you can do it. It waits for you (never
+                    # retried blindly), with the exact obstacle as its reason and the page it showed.
+                    print(f"[Stage 3] {job['title']} @ {job['company']}: {e}. Parked for you.")
+                    _save_failure_evidence(session, app_dir, e.error_code, e)
+                    if tx:
+                        tx.mark("needs_review", ats=handler.name, error=str(e)[:300], error_code=e.error_code)
                 except LoginRequired as e:
                     print(f"[Stage 3] Login required for {job['title']} @ {job['company']}. Marking skipped.")
                     _save_failure_evidence(session, app_dir, "login", e)
@@ -920,6 +999,10 @@ def stage3_run(
                     if tx:
                         tx.mark("skipped", ats=handler.name, error="Login required")
                         tx.refund_attempt()           # the session's fault, not this job's: a signed-out browser must not use up every job's attempts
+                        try:                          # "Sign in and continue" (resume_login.py) opens this page
+                            tx.record_login_url(session.current_url() if hasattr(session, "current_url") else "")
+                        except Exception:
+                            pass
                     if walls == SIGN_IN_WALLS_BEFORE_GIVING_UP:
                         print(f"[Stage 3] {walls} postings in a row on {domain} sent the browser to a sign-in page: the session has probably expired, so "
                               f"that site's remaining jobs wait for the next cycle. Sign in again in the bot's own browser, for example: "
@@ -967,8 +1050,10 @@ def stage3_run(
                     may_have_submitted = submit_attempted and not isinstance(e, UnsupportedForm)
                     _save_failure_evidence(session, app_dir, "unconfirmed" if may_have_submitted else "failed", e)
                     if tx:
-                        tx.mark("unconfirmed" if may_have_submitted else "failed", ats=handler.name, error=str(e))
+                        tx.mark("unconfirmed" if may_have_submitted else "failed", ats=handler.name, error=str(e),
+                                error_code=None if may_have_submitted else getattr(e, "error_code", None))   # LimitReached: "limit"
                 finally:
+                    session.before_advance = None
                     if tx_ctx:
                         try:
                             tx_ctx.__exit__(None, None, None)

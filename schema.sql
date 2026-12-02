@@ -74,6 +74,8 @@ CREATE TABLE IF NOT EXISTS jobs (
                       CHECK (status IN ('pending','in_progress','submitted','failed','duplicate','skipped','unconfirmed')),
     created_at        TEXT NOT NULL,
     updated_at        TEXT NOT NULL,
+    priority          REAL,               -- composite queue priority 0..1 (skills + location/work mode + salary floor); NULL on old rows
+    rank_explanation  TEXT,               -- "High priority: matches 6/7 skills (...), remote (US), meets $60k floor"
     UNIQUE(company_norm, apply_url_canon)
 );
 CREATE INDEX IF NOT EXISTS idx_jobs_status   ON jobs(status);
@@ -100,8 +102,53 @@ CREATE TABLE IF NOT EXISTS applications (
     approval_at       TEXT,
     checkpoint_step   TEXT,
     attempts          INTEGER NOT NULL DEFAULT 0,
+    decision_reason   TEXT,               -- plain-language outcome (decisions.explain): "Waiting for login", "Application confirmed"
+    decision_screenshot TEXT,             -- picture taken during this attempt, e.g. applications/<job>/failure.png
+    lifecycle         TEXT,               -- after a confirmed submit: submitted | replied | interview | rejected | offer
+    target_url        TEXT,               -- where the attempt was going (crash recovery)
+    clicked_submit_at TEXT,               -- committed just before the submit click: set = it may have gone through
+    advanced_at       TEXT,               -- committed before the first click that can move the form forward: set = never retried after a crash
+    login_url         TEXT,               -- the page that showed a sign-in wall ("Sign in and continue" opens it)
     UNIQUE(job_id)
 );
+
+-- What happened after you applied: one dated row per stage change or note (state.LIFECYCLE_STAGES). Never rewritten.
+CREATE TABLE IF NOT EXISTS lifecycle_events (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    job_id      TEXT NOT NULL,
+    kind        TEXT NOT NULL CHECK (kind IN ('stage','note')),
+    stage       TEXT NOT NULL CHECK (stage IN ('submitted','replied','interview','rejected','offer')),
+    note        TEXT NOT NULL DEFAULT '',
+    occurred_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_lifecycle_job ON lifecycle_events(job_id, occurred_at);
+
+-- Reusable application paths (path_memory.py): the steps that led to a CONFIRMED submission on one ATS/employer, replayed first next
+-- time. Plain steps only ({"do": "fill"} / {"do": "click", "category", "label"}): never a submit, a selector or page-supplied code.
+CREATE TABLE IF NOT EXISTS site_paths (
+    signature         TEXT PRIMARY KEY,   -- "<ATS fingerprint or host>|<employer>"
+    steps             TEXT NOT NULL,      -- JSON list of steps
+    success_count     INTEGER NOT NULL DEFAULT 1,
+    drift_count       INTEGER NOT NULL DEFAULT 0,
+    last_verified_at  TEXT NOT NULL,
+    updated_at        TEXT NOT NULL
+);
+
+-- Postings stage 2 dropped before they were queued, and why ("Salary below minimum", "Location ineligible"). One row per posting,
+-- forgotten after 30 days unseen (StateStore.log_stage2_drop).
+CREATE TABLE IF NOT EXISTS stage2_drops (
+    apply_url_canon   TEXT PRIMARY KEY,
+    title             TEXT NOT NULL,
+    company           TEXT NOT NULL,
+    apply_url         TEXT NOT NULL,
+    reason_key        TEXT NOT NULL,
+    reason            TEXT NOT NULL,
+    detail            TEXT,
+    first_seen_at     TEXT NOT NULL,
+    last_seen_at      TEXT NOT NULL,
+    seen_count        INTEGER NOT NULL DEFAULT 1
+);
+CREATE INDEX IF NOT EXISTS idx_stage2_drops_seen ON stage2_drops(last_seen_at DESC);
 CREATE INDEX IF NOT EXISTS idx_apps_status   ON applications(status);
 CREATE INDEX IF NOT EXISTS idx_apps_started  ON applications(started_at DESC);
 

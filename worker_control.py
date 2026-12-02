@@ -15,14 +15,37 @@ STOP = '.worker-stop'
 STARTING = '.worker-starting'
 
 
+def process_alive(pid):
+    """Is process ``pid`` still running? Never sends it anything.
+
+    On Windows ``os.kill(pid, 0)`` is NOT an existence check: 0 is CTRL_C_EVENT, so it tries to send Ctrl+C to that process group
+    (and usually fails, which made a running daemon look stopped). Windows is asked directly instead (tui.data.pid_alive:
+    OpenProcess + GetExitCodeProcess); when it cannot tell, the process counts as alive, so nothing is started twice beside it."""
+    try:
+        pid = int(pid)
+    except (TypeError, ValueError):
+        return False
+    if pid <= 0:
+        return False
+    if os.name == 'nt':
+        from tui.data import pid_alive
+        return pid_alive(pid) is not False
+    try:
+        os.kill(pid, 0)                                   # POSIX: signal 0 only checks that the process exists
+    except PermissionError:
+        return True                                       # it exists; it belongs to someone else
+    except OSError:
+        return False
+    return True
+
+
 def worker_pid(root, db_path):
     if not Path(db_path).is_file():
         return None
     try:
         with sqlite3.connect(f'file:{Path(db_path).resolve()}?mode=ro', uri=True) as con:
             row = con.execute('SELECT holder_pid, holder_host FROM daemon_lock WHERE id=1').fetchone()
-        if row and row[1] == socket.gethostname():
-            os.kill(int(row[0]), 0)
+        if row and row[1] == socket.gethostname() and process_alive(row[0]):
             return int(row[0])
     except (OSError, sqlite3.Error, ValueError):
         pass
@@ -38,15 +61,20 @@ def control(root, db_path, action):
         if action == 'stop':
             try:
                 login_state = json.loads((root / '.login-session.json').read_text())
-                if login_state.get('state') in ('starting', 'open'):
+                if login_state.get('state') in ('starting', 'open', 'continuing'):
                     (root / '.login-no-resume').touch()
+                if login_state.get('state') == 'continuing' and pid and pid == int(login_state.get('pid') or 0):
+                    # The lock is held by the sign-in window finishing one job, not by the worker: a stop file would be read by
+                    # nobody and would stop the next daemon at its first step. It ends by itself and does not restart the worker.
+                    return ('A "Sign in and continue" job is finishing in the bot\'s browser; it ends by itself and automatic '
+                            'applications will not restart afterwards.')
             except (OSError, ValueError):
                 pass
         if action != 'stop':
             try:
                 login = json.loads((root / '.login-session.json').read_text())
-                if login.get('state') in ('starting', 'open'):
-                    os.kill(int(login['pid']), 0)
+                if login.get('state') in ('starting', 'open', 'continuing') and process_alive(login.get('pid')):
+                    # continuing: a "Sign in and continue" job is running in the bot's browser
                     raise ValueError('Finish the sign-in window and click Save and close before starting applications.')
             except (OSError, KeyError, json.JSONDecodeError):
                 pass

@@ -7,9 +7,12 @@ import hashlib
 import os
 import socket
 import sqlite3
-from datetime import datetime, timezone
+import time
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Generator
+
+from decisions import DROP_REASONS, LIFECYCLE_STAGES, explain
 
 # An application in one of these states must never be started again automatically:
 # the posting was (or may have been) applied to, or a human has to look at it first.
@@ -17,6 +20,9 @@ BLOCKING_STATUSES = ("submitted", "unconfirmed", "in_progress", "needs_review", 
 # These can be retried, but only up to `max_attempts` times.
 RETRYABLE_STATUSES = ("failed", "skipped")
 DEFAULT_MAX_ATTEMPTS = 3
+# LIFECYCLE_STAGES (decisions.py): what happened after a confirmed submission. You may move between them in any direction (a correction
+# is just another dated event); only a submitted application has one.
+MAX_LIFECYCLE_NOTE = 1000
 
 
 def utc_now() -> str:
@@ -24,11 +30,33 @@ def utc_now() -> str:
 
 
 class ApplicationTransaction:
-    def __init__(self, state: StateStore, job_id: str, run_id: int, mode: str):
+    # The pictures stage 3 keeps in a job's folder, most telling first: what the page showed when it went wrong, then the filled-in form.
+    EVIDENCE_PICTURES = ("failure.png", "form_snapshot.png")
+
+    def __init__(self, state: StateStore, job_id: str, run_id: int, mode: str, evidence_dir: str | Path | None = None):
         self.state = state
         self.job_id = job_id
         self.run_id = run_id
         self.mode = mode
+        self.evidence_dir = Path(evidence_dir) if evidence_dir else None
+        self.opened_at = time.time()
+
+    def _picture(self) -> str | None:
+        """The picture taken during *this* attempt (an older attempt's would show the wrong page), as a forward-slash path, or None."""
+        if self.evidence_dir is None:
+            return None
+        for name in self.EVIDENCE_PICTURES:
+            path = self.evidence_dir / name
+            try:
+                if path.is_file() and path.stat().st_mtime >= self.opened_at - 2:
+                    try:
+                        path = path.resolve().relative_to(Path.cwd().resolve())
+                    except ValueError:
+                        pass
+                    return path.as_posix()
+            except OSError:
+                continue
+        return None
 
     def mark(
         self,
@@ -44,10 +72,13 @@ class ApplicationTransaction:
         # Every transition *into* in_progress is one attempt; a retry also restarts the
         # staleness clock so an old row cannot look stale the moment it is retried.
         starts_attempt = 1 if status == "in_progress" else 0
+        reason = explain(status, error_code, error)
+        picture = None if status == "in_progress" else self._picture()
         self.state.conn.execute(
             """
-            INSERT INTO applications(job_id, run_id, status, mode, ats, ats_id, started_at, submitted_at, finished_at, error_code, error_message, attempts)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            INSERT INTO applications(job_id, run_id, status, mode, ats, ats_id, started_at, submitted_at, finished_at, error_code, error_message, attempts,
+                                     decision_reason, decision_screenshot)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(job_id) DO UPDATE SET
                 run_id = excluded.run_id,
                 status = excluded.status,
@@ -58,10 +89,19 @@ class ApplicationTransaction:
                 finished_at = excluded.finished_at,
                 error_code = excluded.error_code,
                 error_message = excluded.error_message,
-                attempts = applications.attempts + ?
+                attempts = applications.attempts + ?,
+                decision_reason = excluded.decision_reason,
+                decision_screenshot = excluded.decision_screenshot,
+                clicked_submit_at = CASE WHEN excluded.status = 'in_progress' THEN NULL ELSE applications.clicked_submit_at END,
+                advanced_at = CASE WHEN excluded.status = 'in_progress' THEN NULL ELSE applications.advanced_at END
             """,
-            (self.job_id, self.run_id, status, self.mode, ats, ats_id, now, sub_at, fin_at, error_code, error, starts_attempt, starts_attempt),
+            (self.job_id, self.run_id, status, self.mode, ats, ats_id, now, sub_at, fin_at, error_code, error, starts_attempt,
+             reason, picture, starts_attempt),
         )
+        if status == "submitted":
+            self.state._start_lifecycle(self.job_id)
+        if status == "in_progress":
+            self._advanced = False                        # a new attempt: its first forward click is stamped again
         self.state.conn.commit()
 
     def refund_attempt(self) -> None:
@@ -75,6 +115,40 @@ class ApplicationTransaction:
             "UPDATE applications SET checkpoint_step = ? WHERE job_id = ?",
             (step_name, self.job_id),
         )
+        self.state.conn.commit()
+
+    # Crash recovery (StateStore.recover_interrupted) reads these three. Each is committed at once: a process that dies right after
+    # must leave them on disk.
+
+    def record_target(self, url: str) -> None:
+        """Where this attempt is going. Also marks the row as written by a version that stamps the submit click."""
+        self.state.conn.execute("UPDATE applications SET target_url = ? WHERE job_id = ?", (str(url or "")[:2000], self.job_id))
+        self.state.conn.commit()
+
+    def record_login_url(self, url: str) -> None:
+        """The page that showed a sign-in wall, so "Sign in and continue" can open it (resume_login.py)."""
+        self.state.conn.execute("UPDATE applications SET login_url = ? WHERE job_id = ?", (str(url or "")[:2000] or None, self.job_id))
+        self.state.conn.commit()
+
+    def stamp_advanced(self) -> None:
+        """Called before any click that can move the form forward (PlaywrightSession.before_advance). Some sites send the application
+        from a "Continue" or "Review and submit", so after this a crash is never retried. Written once per attempt. Not called for the
+        agent's clicks that cannot send anything (a cookie banner, the "Apply" that opens the form: page_state.cannot_send); a site
+        handler's click by selector always calls it."""
+        if getattr(self, "_advanced", False):
+            return
+        self.state.conn.execute("UPDATE applications SET advanced_at = ? WHERE job_id = ?", (utc_now(), self.job_id))
+        self.state.conn.commit()
+        self._advanced = True
+
+    def stamp_submit_click(self) -> None:
+        """Called *before* the submit button is pressed: from here on the outcome may be "it went through"."""
+        self.state.conn.execute("UPDATE applications SET clicked_submit_at = ? WHERE job_id = ?", (utc_now(), self.job_id))
+        self.state.conn.commit()
+
+    def clear_submit_click(self) -> None:
+        """The submit turned out not to press anything (no button, or the form refused it): nothing was sent."""
+        self.state.conn.execute("UPDATE applications SET clicked_submit_at = NULL WHERE job_id = ?", (self.job_id,))
         self.state.conn.commit()
 
 
@@ -103,17 +177,52 @@ class StateStore:
         ("pending_questions", "proposal_verified", "INTEGER NOT NULL DEFAULT 0", None),
         ("pending_questions", "proposal_note", "TEXT", None),
         ("pending_questions", "proposal_scope", "TEXT NOT NULL DEFAULT ''", None),
+        # Jobs queued before the composite priority existed keep their old order: priority starts as the skill score.
+        ("jobs", "priority", "REAL", "UPDATE jobs SET priority = score"),
+        ("jobs", "rank_explanation", "TEXT", None),
+        # Plain-language outcome (decisions.explain) and the picture of this attempt; old rows get their reason backfilled below.
+        ("applications", "decision_reason", "TEXT", None),
+        ("applications", "decision_screenshot", "TEXT", None),
+        # Where a submitted application stands now (LIFECYCLE_STAGES); its dated history is in lifecycle_events.
+        ("applications", "lifecycle", "TEXT", None),
+        # Crash recovery: where the attempt was going, and (committed before the click) that a submit was being attempted.
+        ("applications", "target_url", "TEXT", None),
+        ("applications", "clicked_submit_at", "TEXT", None),
+        ("applications", "advanced_at", "TEXT", None),
+        # Sign in and continue (resume_login.py): the page that showed the sign-in wall.
+        ("applications", "login_url", "TEXT", None),
     )
 
     def _migrate(self) -> None:
         """Bring a database created by an older schema up to date."""
+        added: set[tuple[str, str]] = set()
         for table, column, ddl, backfill in self._COLUMN_MIGRATIONS:
             cols = {row["name"] for row in self.conn.execute(f"PRAGMA table_info({table})")}
             if cols and column not in cols:
-                self.conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {ddl}")
+                try:
+                    self.conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {ddl}")
+                except sqlite3.OperationalError as e:            # another process (daemon / dashboard) added it a moment ago
+                    if "duplicate column" not in str(e).lower():
+                        raise
+                    continue
+                added.add((table, column))
                 if backfill:
                     self.conn.execute(backfill)
+        # Every start, not only the one that added the column: a backfill cut short by a crash is finished next time. Cheap when done.
+        if self.conn.execute("SELECT 1 FROM applications WHERE decision_reason IS NULL LIMIT 1").fetchone():
+            self._explain_applications("decision_reason IS NULL")
+        # Every submitted application is tracked from "submitted", dated when it was sent (also those from before tracking existed,
+        # or written by a path that did not start it). Idempotent: a row that already has a stage or a history is left alone.
+        self._start_lifecycle()
         self.conn.commit()
+
+    def _explain_applications(self, where: str, args: tuple = ()) -> None:
+        """Write the plain-language reason (decisions.explain) on the application rows matching ``where``. The caller commits."""
+        rows = self.conn.execute(f"SELECT job_id, status, error_code, error_message FROM applications WHERE {where}", args).fetchall()
+        self.conn.executemany(
+            "UPDATE applications SET decision_reason = ? WHERE job_id = ?",
+            [(explain(r["status"], r["error_code"], r["error_message"]), r["job_id"]) for r in rows],
+        )
 
     @classmethod
     def from_connection(cls, conn: sqlite3.Connection) -> StateStore:
@@ -135,19 +244,14 @@ class StateStore:
                 existing = self.conn.execute("SELECT holder_pid, holder_host FROM daemon_lock WHERE id = 1").fetchone()
                 if existing and existing["holder_host"] == host and existing["holder_pid"] != pid:
                     holder_pid = existing["holder_pid"]
-                    is_alive = False
+                    # Never a signal (on Windows os.kill(pid, 0) sends Ctrl+C), and "may not look" counts as alive (an elevated
+                    # daemon must not lose its lock), while an exited process with a handle still open somewhere counts as dead.
+                    from worker_control import process_alive
+
                     try:
-                        if os.name == "nt":
-                            import ctypes
-                            h = ctypes.windll.kernel32.OpenProcess(0x1000, False, holder_pid)
-                            if h:
-                                ctypes.windll.kernel32.CloseHandle(h)
-                                is_alive = True
-                        else:
-                            os.kill(holder_pid, 0)
-                            is_alive = True
+                        is_alive = process_alive(holder_pid)
                     except Exception:
-                        is_alive = False
+                        is_alive = True                   # cannot tell: leave the lock alone
                     if not is_alive:
                         self.conn.execute("DELETE FROM daemon_lock WHERE id = 1")
                         self.conn.commit()
@@ -254,9 +358,10 @@ class StateStore:
             INSERT INTO jobs(
                 id, run_id, title, company, company_norm, location, remote, url,
                 apply_url, apply_url_canon, posted_at, description, salary_min,
-                salary_max, currency, source, score, reason, ats, status, created_at, updated_at
+                salary_max, currency, source, score, reason, ats, status, created_at, updated_at,
+                priority, rank_explanation
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(id) DO UPDATE SET
                 run_id          = excluded.run_id,
                 title           = excluded.title,
@@ -276,7 +381,9 @@ class StateStore:
                 score           = excluded.score,
                 reason          = excluded.reason,
                 ats             = coalesce(excluded.ats, jobs.ats),
-                updated_at      = excluded.updated_at
+                updated_at      = excluded.updated_at,
+                priority        = excluded.priority,
+                rank_explanation = excluded.rank_explanation      -- always paired with the priority it explains
             """,
             (
                 job["id"],
@@ -295,18 +402,160 @@ class StateStore:
                 job.get("salary_max"),
                 job.get("currency", "USD"),
                 job.get("source", "unknown"),
-                float(job.get("score", 0.0)),
+                float(job.get("score") or 0.0),
                 job.get("reason"),
                 job.get("ats"),
                 job.get("status", "pending"),
                 now,
                 now,
+                float(job["priority"]) if isinstance(job.get("priority"), (int, float)) else float(job.get("score") or 0.0),
+                job.get("rank_explanation"),
             ),
         )
         self.conn.commit()
 
+    # ---- After you applied (lifecycle) ------------------------------------------
+
+    _MISSING_START = ("a.status = 'submitted' AND NOT EXISTS (SELECT 1 FROM lifecycle_events e "
+                      "WHERE e.job_id = a.job_id AND e.kind = 'stage' AND e.stage = 'submitted')")
+
+    def _start_lifecycle(self, job_id: str | None = None) -> None:
+        """Every submitted application starts at "submitted" with that event, dated when it was sent. Fills in only what is missing
+        (also for one written by an older daemon before you moved it on), so it is safe to call any time. Caller commits."""
+        only, args = (" AND a.job_id = ?", (job_id,)) if job_id is not None else ("", ())
+        self.conn.execute(f"UPDATE applications AS a SET lifecycle = 'submitted' WHERE a.status = 'submitted' AND a.lifecycle IS NULL{only}", args)
+        self.conn.execute(
+            f"""
+            INSERT INTO lifecycle_events(job_id, kind, stage, note, occurred_at)
+            SELECT a.job_id, 'stage', 'submitted', '', COALESCE(a.submitted_at, a.finished_at, a.started_at, ?)
+              FROM applications a WHERE {self._MISSING_START}{only}
+            """,
+            (utc_now(), *args),
+        )
+
+    def _tracked(self, job_id: str) -> sqlite3.Row:
+        row = self.conn.execute("SELECT status, lifecycle FROM applications WHERE job_id = ?", (job_id,)).fetchone()
+        if row is None or row["status"] != "submitted":
+            raise ValueError(f"{job_id} is not a submitted application, so there is nothing to track after applying")
+        self._start_lifecycle(job_id)
+        return row
+
+    @staticmethod
+    def _note(note: str) -> str:
+        note = " ".join(str(note or "").split())
+        if len(note) > MAX_LIFECYCLE_NOTE:
+            raise ValueError(f"the note is longer than {MAX_LIFECYCLE_NOTE} characters")
+        return note
+
+    def set_lifecycle(self, job_id: str, stage: str, note: str = "") -> str:
+        """Move a submitted application to ``stage`` (any direction), keeping a dated event with ``note``. Returns the stage it left."""
+        if stage not in LIFECYCLE_STAGES:
+            raise ValueError(f"the stage must be one of: {', '.join(LIFECYCLE_STAGES)}")
+        note = self._note(note)
+        previous = self._tracked(job_id)["lifecycle"] or "submitted"
+        self.conn.execute("UPDATE applications SET lifecycle = ? WHERE job_id = ?", (stage, job_id))
+        self.conn.execute(
+            "INSERT INTO lifecycle_events(job_id, kind, stage, note, occurred_at) VALUES (?, 'stage', ?, ?, ?)", (job_id, stage, note, utc_now())
+        )
+        self.conn.commit()
+        return previous
+
+    def add_lifecycle_note(self, job_id: str, note: str) -> None:
+        """A dated note on a submitted application, without changing its stage ("Sent the take-home")."""
+        current = self._tracked(job_id)["lifecycle"] or "submitted"
+        note = self._note(note)
+        if not note:
+            raise ValueError("the note is empty")
+        self.conn.execute(
+            "INSERT INTO lifecycle_events(job_id, kind, stage, note, occurred_at) VALUES (?, 'note', ?, ?, ?)", (job_id, current, note, utc_now())
+        )
+        self.conn.commit()
+
+    def lifecycle_events(self, job_id: str) -> list[dict[str, Any]]:
+        """The dated history of one application after it was sent, oldest first."""
+        rows = self.conn.execute(
+            "SELECT kind, stage, note, occurred_at FROM lifecycle_events WHERE job_id = ? ORDER BY occurred_at, id", (job_id,)
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    def lifecycle_counts(self) -> dict[str, int]:
+        """How many submitted applications stand at each stage (every stage present, 0 when none)."""
+        counts = dict.fromkeys(LIFECYCLE_STAGES, 0)
+        for r in self.conn.execute(
+            "SELECT COALESCE(lifecycle, 'submitted') AS lifecycle, COUNT(*) AS n FROM applications WHERE status = 'submitted' GROUP BY 1"
+        ):
+            if r["lifecycle"] in counts:
+                counts[r["lifecycle"]] = r["n"]
+        return counts
+
+    def lifecycle_jobs(self, stage: str | None = None, job_prefix: str | None = None) -> list[dict[str, Any]]:
+        """Submitted applications with their stage and last update, most recently updated first; optionally one stage or job-id prefix."""
+        where, args = ["a.status = 'submitted'"], []
+        if stage:
+            where.append("COALESCE(a.lifecycle, 'submitted') = ?")
+            args.append(stage)
+        if job_prefix is not None:
+            if not job_prefix:
+                return []                                         # an empty id must not match every application
+            where.append("a.job_id LIKE ? ESCAPE '\\'")
+            args.append(job_prefix.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%")
+        rows = self.conn.execute(
+            f"""
+            SELECT a.job_id, COALESCE(a.lifecycle, 'submitted') AS lifecycle, a.submitted_at, j.title, j.company,
+                   (SELECT MAX(e.occurred_at) FROM lifecycle_events e WHERE e.job_id = a.job_id) AS updated_at
+              FROM applications a LEFT JOIN jobs j ON j.id = a.job_id
+             WHERE {' AND '.join(where)}
+             ORDER BY COALESCE(updated_at, a.submitted_at, a.started_at) DESC
+            """,
+            args,
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    # ---- Stage 2 drop log -----------------------------------------------------
+
+    DROP_LOG_DAYS = 30
+
+    def log_stage2_drops(self, drops: list[tuple[dict[str, Any], str, str]]) -> None:
+        """Remember why stage 2 dropped postings, as ``(job, reason_key, detail)``: one row per posting (seen again in a later cycle =
+        counted, not duplicated), forgotten after ``DROP_LOG_DAYS`` days unseen. One short write and one commit for the whole batch,
+        so the cycle never holds the database's write lock while it filters; on failure nothing is half-written."""
+        now = utc_now()
+        rows = []
+        for job, reason_key, detail in drops:
+            url = str(job.get("apply_url") or "")
+            canon = str(job.get("apply_url_canon") or url.split("?")[0])
+            if canon:
+                rows.append((canon, str(job.get("title") or "")[:200], str(job.get("company") or "")[:200], url[:1000], reason_key,
+                             DROP_REASONS.get(reason_key, reason_key), str(detail or "")[:300], now, now))
+        cutoff = (datetime.now(timezone.utc) - timedelta(days=self.DROP_LOG_DAYS)).isoformat()
+        try:
+            self.conn.executemany(
+                """
+                INSERT INTO stage2_drops(apply_url_canon, title, company, apply_url, reason_key, reason, detail, first_seen_at, last_seen_at, seen_count)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
+                ON CONFLICT(apply_url_canon) DO UPDATE SET
+                    title = excluded.title, company = excluded.company, apply_url = excluded.apply_url, reason_key = excluded.reason_key,
+                    reason = excluded.reason, detail = excluded.detail, last_seen_at = excluded.last_seen_at, seen_count = stage2_drops.seen_count + 1
+                """,
+                rows,
+            )
+            self.conn.execute("DELETE FROM stage2_drops WHERE last_seen_at < ?", (cutoff,))
+            self.conn.commit()
+        except sqlite3.Error:
+            self.conn.rollback()
+            raise
+
+    def log_stage2_drop(self, job: dict[str, Any], reason_key: str, detail: str = "") -> None:
+        self.log_stage2_drops([(job, reason_key, detail)])
+
+    def stage2_drops(self, since: str | None = None) -> list[dict[str, Any]]:
+        """Postings stage 2 dropped (newest first), optionally only those seen since an ISO timestamp."""
+        sql = "SELECT * FROM stage2_drops" + (" WHERE last_seen_at >= ?" if since else "") + " ORDER BY last_seen_at DESC, company"
+        return [dict(r) for r in self.conn.execute(sql, (since,) if since else ()).fetchall()]
+
     def get_pending_jobs(self) -> list[dict[str, Any]]:
-        cur = self.conn.execute("SELECT * FROM jobs WHERE status = 'pending' ORDER BY score DESC")
+        """Pending jobs, highest composite priority first (skill score breaks ties)."""
+        cur = self.conn.execute("SELECT * FROM jobs WHERE status = 'pending' ORDER BY COALESCE(priority, score) DESC, score DESC")
         return [dict(row) for row in cur.fetchall()]
 
     def is_already_submitted(self, apply_url: str, max_attempts: int = DEFAULT_MAX_ATTEMPTS) -> bool:
@@ -336,31 +585,49 @@ class StateStore:
         )
         return cur.fetchone() is not None
 
-    def recover_stale_in_progress(self, minutes: int = 10) -> int:
-        """Resolve applications whose process died mid-flight.
+    def recover_interrupted(self, minutes: int = 10) -> dict[str, int]:
+        """Resolve applications whose process died mid-flight (a crash, a killed process, a lost network), never applying twice.
 
-        The outcome of such an attempt is unknown (the form may well have been submitted), so it is
-        parked as ``needs_review`` -- which blocks automatic retries -- instead of being retried.
+        * the submit click was stamped -> ``unconfirmed``: it may have gone through, so it is never retried; reverify.py looks at
+          the posting later and upgrades it to ``submitted`` when the site shows the application;
+        * nothing was clicked forward at all (no ``advanced_at``: at most a cookie banner or the "Apply" that opens the form), and
+          the attempt recorded its target (so it is from a version that stamps clicks) -> nothing can have been sent:
+          ``failed``/``interrupted``, tried again next cycle. The attempt still counts,
+          so a posting that kills the run every time stops after ``max_attempts``;
+        * anything else -> the outcome is unknown (a "Continue" or "Review and submit" may have sent it, or an older version wrote
+          the row): parked as ``needs_review`` for you, never retried.
         """
-        cur = self.conn.execute(
-            """
-            UPDATE applications
-               SET status = 'needs_review',
-                   finished_at = ?,
-                   error_message = 'interrupted: outcome unknown, verify manually'
-             WHERE status = 'in_progress'
-               AND datetime(started_at) < datetime('now', ?)
-            """,
-            (utc_now(), f"-{int(minutes)} minutes"),
-        )
+        now, older = utc_now(), f"-{int(minutes)} minutes"
+        stale = "status = 'in_progress' AND datetime(started_at) < datetime('now', ?)"
+        ids = [r["job_id"] for r in self.conn.execute(f"SELECT job_id FROM applications WHERE {stale}", (older,))]
+        unconfirmed = self.conn.execute(
+            f"""UPDATE applications SET status = 'unconfirmed', finished_at = ?,
+                       error_message = 'interrupted after the submit click: outcome unknown; looked at again before anything is retried'
+                 WHERE {stale} AND clicked_submit_at IS NOT NULL""", (now, older)).rowcount
+        requeued = self.conn.execute(
+            f"""UPDATE applications SET status = 'failed', error_code = 'interrupted', finished_at = ?,
+                       error_message = 'interrupted before the submit click' || COALESCE(' (last step: ' || checkpoint_step || ')', '')
+                                       || '; tried again next cycle'
+                 WHERE {stale} AND clicked_submit_at IS NULL AND advanced_at IS NULL AND target_url IS NOT NULL""", (now, older)).rowcount
+        parked = self.conn.execute(
+            f"""UPDATE applications SET status = 'needs_review', finished_at = ?, error_message = 'interrupted: outcome unknown, verify manually'
+                 WHERE {stale}""", (now, older)).rowcount
+        if ids:
+            marks = ",".join("?" for _ in ids)
+            self._explain_applications(f"job_id IN ({marks})", tuple(ids))
         self.conn.commit()
-        return cur.rowcount
+        return {"unconfirmed": unconfirmed, "requeued": requeued, "parked": parked}
+
+    def recover_stale_in_progress(self, minutes: int = 10) -> int:
+        """How many interrupted applications ``recover_interrupted`` resolved (kept for callers that only want the number)."""
+        return sum(self.recover_interrupted(minutes).values())
 
     # ---- Applications -------------------------------------------------------
 
     @contextlib.contextmanager
-    def transaction(self, job_id: str, run_id: int, mode: str = "autonomous") -> Generator[ApplicationTransaction, None, None]:
-        tx = ApplicationTransaction(self, job_id, run_id, mode)
+    def transaction(self, job_id: str, run_id: int, mode: str = "autonomous",
+                    evidence_dir: str | Path | None = None) -> Generator[ApplicationTransaction, None, None]:
+        tx = ApplicationTransaction(self, job_id, run_id, mode, evidence_dir=evidence_dir)
         tx.mark("in_progress")
         try:
             yield tx
@@ -636,11 +903,14 @@ class StateStore:
             f"""
             UPDATE applications
                SET status = 'submitted', submitted_at = COALESCE(submitted_at, ?), finished_at = ?, error_code = NULL,
-                   error_message = 'applied by hand (marked in the web interface)', approved_by_user = 1, approval_at = ?
+                   error_message = 'applied by hand (marked in the web interface)', approved_by_user = 1, approval_at = ?,
+                   decision_screenshot = NULL
              WHERE job_id = ? AND status IN ({marks})
             """,
             (now, now, now, job_id, *self._DECIDABLE),
         )
+        self._explain_applications("job_id = ?", (job_id,))
+        self._start_lifecycle(job_id)
         self.conn.commit()
         return cur.rowcount > 0
 
@@ -648,9 +918,11 @@ class StateStore:
         """Never apply to this posting: a skip with a reason code is final (``is_already_submitted`` keeps it out of every queue)."""
         marks = ",".join("?" for _ in self._DECIDABLE)
         cur = self.conn.execute(
-            f"UPDATE applications SET status = 'skipped', error_code = 'declined', error_message = ?, finished_at = ? WHERE job_id = ? AND status IN ({marks})",
+            f"UPDATE applications SET status = 'skipped', error_code = 'declined', error_message = ?, finished_at = ?, decision_screenshot = NULL "
+            f"WHERE job_id = ? AND status IN ({marks})",
             (reason[:300], utc_now(), job_id, *self._DECIDABLE),
         )
+        self._explain_applications("job_id = ?", (job_id,))
         self.conn.commit()
         return cur.rowcount > 0
 
@@ -702,6 +974,8 @@ class StateStore:
             """,
             (now, now, ("confirmed on a later look: " + evidence)[:300], job_id),
         )
+        self._explain_applications("job_id = ?", (job_id,))
+        self._start_lifecycle(job_id)
         self.conn.commit()
         return cur.rowcount > 0
 
@@ -851,6 +1125,7 @@ class StateStore:
             "UPDATE applications SET status = 'skipped', error_code = 'not_a_fit', error_message = ?, finished_at = ? WHERE job_id = ?",
             (message[:300], utc_now(), job_id),
         )
+        self._explain_applications("job_id = ?", (job_id,))
         self.conn.commit()
         return cur.rowcount > 0
 

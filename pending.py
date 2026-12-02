@@ -94,7 +94,7 @@ def plural(n: int, one: str, many: str | None = None) -> str:
 
 
 def render(snap: data.Snapshot, parked: list[data.ParkedRow], color: bool = False, width: int = 100, now: datetime | None = None,
-           outreach: list[data.OutreachRow] | None = None) -> str:
+           outreach: list[data.OutreachRow] | None = None, digest_line: str = "") -> str:
     s = Style(color)
     now = now or datetime.now().astimezone()
     width = max(50, width)
@@ -110,6 +110,15 @@ def render(snap: data.Snapshot, parked: list[data.ParkedRow], color: bool = Fals
     def more(total: int) -> None:
         if total > SHOWN:
             line(s.dim(f"… and {total - SHOWN} more"), 3)
+
+    def why(p: data.ParkedRow) -> None:
+        """The plain reason, why it was queued where it was, and the picture of that attempt (paths open from this folder)."""
+        if p.reason:
+            line(s.dim("why: ") + clip(p.reason, width - 12), 5)
+        if p.rank_explanation:
+            line(s.dim("ranked: " + clip(p.rank_explanation, width - 15)), 5)
+        if p.screenshot:
+            line(s.dim("picture: " + clip(p.screenshot, width - 15)), 5)
 
     d = snap.daemon
     line(s.bold("AUTO-APPLIER") + s.dim(f"  ·  what is waiting for you  ·  {now.strftime('%a %d %b %H:%M')}"))
@@ -132,6 +141,8 @@ def render(snap: data.Snapshot, parked: list[data.ParkedRow], color: bool = Fals
         line(f"ollama  {s.good('up')} ({loaded})")
     cap_note = f"{snap.cap_used}/{snap.cap_limit} of the daily cap used" if snap.cap_limit else "no daily cap"
     line(f"today   {snap.today.get('submitted', 0)} submitted  ·  {cap_note}")
+    if digest_line:
+        line(s.dim(digest_line))
 
     questions = snap.pending
     disputed = [v for v in snap.vetoes if v.where == "disputed"]
@@ -170,17 +181,20 @@ def render(snap: data.Snapshot, parked: list[data.ParkedRow], color: bool = Fals
         for p in apply_by_hand[:SHOWN]:
             line(f"• {clip(p.title, 46)} @ {clip(p.company, 22)}", 3)
             link(p.url, 5)
+            why(p)
         more(len(apply_by_hand))
     if verify:
         line(s.need(plural(len(verify), "job")) + " to check by hand (a run was cut off: did the application go through?)", 1)
         for p in verify[:SHOWN]:
             line(f"• {clip(p.title, 46)} @ {clip(p.company, 22)}", 3)
             link(p.url, 5)
+            why(p)
         more(len(verify))
     if other:
         line(s.need(plural(len(other), "other parked job")) + " (python -m tui, then the job's detail for why)", 1)
         for p in other[:SHOWN]:
-            line(f"• {clip(p.title, 40)} @ {clip(p.company, 20)}  " + s.dim(clip(p.detail, 40)), 3)
+            line(f"• {clip(p.title, 40)} @ {clip(p.company, 20)}", 3)
+            why(p)
         more(len(other))
     if probation:
         line(s.warn(plural(len(probation), "site")) + " on probation: filled in and reviewed, not submitted until trusted", 1)
@@ -208,6 +222,23 @@ def render(snap: data.Snapshot, parked: list[data.ParkedRow], color: bool = Fals
     return "\n".join(out)
 
 
+def _digest_line(root: Path) -> str:
+    """The last 24 hours in one line (digest.py), or nothing when the database cannot be read. Read-only."""
+    try:
+        import digest
+
+        db = root / str((data.load_config(root).get("daemon") or {}).get("state_db", "state.db"))
+        if not db.is_file():
+            return ""
+        conn = digest.open_read_only(db)
+        try:
+            return digest.summary_line(digest.build(conn))
+        finally:
+            conn.close()
+    except Exception:                                                    # a briefing must never fail over its summary line
+        return ""
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="What is waiting for you (read-only).")
     ap.add_argument("--watch", type=int, default=0, metavar="SECONDS", help="redraw every SECONDS until Ctrl+C")
@@ -224,7 +255,8 @@ def main(argv: list[str] | None = None) -> int:
     def once() -> str:
         width = shutil.get_terminal_size((100, 30)).columns - 1
         snap = data.snapshot(args.root)
-        return render(snap, data.parked_for_you(args.root), color=color, width=width, outreach=data.outreach_waiting(args.root))
+        return render(snap, data.parked_for_you(args.root), color=color, width=width, outreach=data.outreach_waiting(args.root),
+                      digest_line=_digest_line(Path(args.root)))
 
     if not args.watch:
         print(once())

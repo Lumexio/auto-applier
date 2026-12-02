@@ -10,6 +10,7 @@ from __future__ import annotations
 import time
 from typing import Any
 
+import path_memory
 from agent import AgentStop, ApplyAgent
 from page_state import take_snapshot
 
@@ -18,7 +19,9 @@ from .base import (
     BaseHandler,
     CaptchaEncountered,
     DuplicateApplication,
+    LimitReached,
     LoginRequired,
+    ManualStepRequired,
     NeedsHumanInput,
     PostingClosed,
     PreparedForm,
@@ -56,16 +59,36 @@ class AgentHandler(BaseHandler):
     def run_from_current_page(self, profile: dict[str, Any], job: dict[str, Any]) -> PreparedForm:
         """Walk the application from wherever the session is now. Used directly when another handler hands over."""
         self._job = job
+        store = getattr(self, "path_store", None)
+        key = path = None
+        if store is not None:                              # a path that worked on this site before is replayed first (path_memory.py)
+            try:
+                key = path_memory.key_for(job, self.session.current_url() if hasattr(self.session, "current_url") else job.get("apply_url", "")) or None
+                path = path_memory.load(store, key) if key else None
+            except Exception:
+                key = path = None                          # no stored path is never a reason to fail an application
         agent = ApplyAgent(
-            self.session, profile, job, solve=self._solve_questions, cfg=self.agent_cfg, llm_cfg=self.llm_cfg, trace_dir=self.trace_dir
+            self.session, profile, job, solve=self._solve_questions, cfg=self.agent_cfg, llm_cfg=self.llm_cfg, trace_dir=self.trace_dir,
+            path=path,
         )
         try:
             ready = agent.run()
         except AgentStop as stop:
             raise self._exception_for(stop) from stop
+        finally:
+            if agent.drifted and store is not None and key:
+                try:
+                    path_memory.note_drift(store, key, str(job.get("id") or "") or None, agent.drift_detail)
+                except Exception as e:                     # logging a site change must never fail the application, but say so
+                    print(f"[Stage 3] Could not record a path change ({type(e).__name__}: {e}).")
         self._agent, self._ready_button = agent, ready.submit
+        self._walked = (key, list(agent.walked)) if key else None
         shot = self.session.screenshot() if hasattr(self.session, "screenshot") else b""
         return PreparedForm(steps=[], review_screenshot=shot, ats=self.name)
+
+    def walked_path(self) -> tuple[str, list[dict[str, str]]] | None:
+        """(path signature, the steps this walk took), for stage 3 to remember once the submission is confirmed."""
+        return getattr(self, "_walked", None)
 
     @staticmethod
     def _exception_for(stop: AgentStop) -> Exception:
@@ -78,6 +101,12 @@ class AgentHandler(BaseHandler):
             return CaptchaEncountered(reason)
         if stop.kind == "login":
             return LoginRequired(reason)
+        if stop.kind == "verification":
+            return ManualStepRequired("verification_code", reason)
+        if stop.kind == "account":
+            return ManualStepRequired("account_required", reason)
+        if stop.kind == "budget":
+            return LimitReached(reason)
         if stop.kind == "needs_input":
             if stop.reason.startswith(("the form shows errors:", "the site rejected the last step:")):
                 return UnsupportedForm(reason)
@@ -117,7 +146,7 @@ class AgentHandler(BaseHandler):
             fresh = [e for e in snap.errors if e not in self._errors_before]
             if fresh:
                 return False, "form rejected the submit: " + "; ".join(fresh[:3])
-            if snap.page_type in ("closed", "already_applied", "login", "captcha"):
+            if snap.page_type in ("closed", "already_applied", "login", "captcha", "email_verification", "account_creation"):
                 seen = f" ({snap.captcha_detail})" if snap.page_type == "captcha" and snap.captcha_detail else ""
                 return None, f"after submitting, the page became: {snap.page_type}{seen}"
             self.session.wait_for_timeout(500)

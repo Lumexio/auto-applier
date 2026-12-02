@@ -15,7 +15,7 @@ class RateLimiter:
     def __init__(
         self,
         state: Any = None,
-        per_day: int | None = 25,                 # None: no daily cap (see limits.py); the per-domain hourly cap still applies
+        per_day: int | None = 25,                 # None: no daily cap (see apply_limits.py); the per-domain hourly cap still applies
         per_domain_per_hour: int = 5,
     ) -> None:
         self.state = state

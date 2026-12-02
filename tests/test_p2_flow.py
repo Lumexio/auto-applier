@@ -365,14 +365,14 @@ def test_an_unconfirmed_submit_is_upgraded_when_reloading_the_posting_shows_it_w
 def test_assisted_mode_still_asks_first_and_shares_the_same_outcome_pipeline():
     with tmp_cwd() as tmp:
         page = DynPage(after_submit="success")
-        with patch("builtins.input", return_value="n"):
+        with patch("builtins.input", return_value="n"), patch("stage3_apply.run._stdin_is_terminal", return_value=True):   # someone at a terminal
             store, _ = run_stage3(tmp, page, mode="assisted")
         assert app_row(store, "g1")["status"] == "skipped" and app_row(store, "g1")["error_code"] is None and not page.submitted
         store.close()
 
     with tmp_cwd() as tmp:
         page = DynPage(after_submit="success")
-        with patch("builtins.input", return_value="y"):
+        with patch("builtins.input", return_value="y"), patch("stage3_apply.run._stdin_is_terminal", return_value=True):   # someone at a terminal
             store, _ = run_stage3(tmp, page, mode="assisted")
         assert app_row(store, "g1")["status"] == "submitted"
         store.close()
